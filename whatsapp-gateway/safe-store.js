@@ -8,6 +8,44 @@ import { Mutex } from "async-mutex";
 const activeAuthOps = new Map();
 const authFileLocks = new Map();
 const folderBatchLocks = new Map();
+let txSequenceCounter = 0;
+
+function nextBatchId() {
+  txSequenceCounter += 1;
+  return `${Date.now()}-${String(txSequenceCounter).padStart(8, "0")}-${crypto.randomBytes(4).toString("hex")}`;
+}
+
+function readContainerBootId() {
+  try {
+    if (fs.existsSync("/proc/sys/kernel/random/boot_id")) {
+      return fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() || null;
+    }
+  } catch {
+    // Non-Linux host
+  }
+  return null;
+}
+
+function computeOperationsChecksum(operations, BufferJSON) {
+  return crypto
+    .createHash("sha256")
+    .update(JSON.stringify(operations, BufferJSON?.replacer || null))
+    .digest("hex");
+}
+
+async function fsyncDirectoryBestEffort(dirPath) {
+  let dirHandle = null;
+  try {
+    dirHandle = await fsp.open(dirPath, "r");
+    await dirHandle.sync();
+  } catch {
+    // Directory fsync is unsupported on Windows and some container overlays
+  } finally {
+    if (dirHandle) {
+      await dirHandle.close().catch(() => {});
+    }
+  }
+}
 
 function getAuthFileLock(filePath) {
   let mutex = authFileLocks.get(filePath);
@@ -217,20 +255,64 @@ function isProcessAlive(pid) {
  */
 export async function acquireGatewayVolumeLock(
   sessionsRoot,
-  { leaseTtlMs = 30000, waitMs = 4000, allowForceTakeoverAfterStale = true } = {},
+  {
+    leaseTtlMs = 20000,
+    waitMs = 25000,
+    allowForceTakeoverAfterStale = true,
+    onLeaseLost = null,
+    isShuttingDown = null,
+  } = {},
 ) {
   await fsp.mkdir(sessionsRoot, { recursive: true });
   const lockPath = path.join(sessionsRoot, ".gateway-owner.lock");
+  const epochPath = path.join(sessionsRoot, ".gateway-owner.epoch");
   const ownerToken = crypto.randomUUID();
   const hostname = os.hostname();
+  const bootId = readContainerBootId();
+  const replicaId = process.env.RAILWAY_REPLICA_ID || null;
+  const deploymentId = process.env.RAILWAY_DEPLOYMENT_ID || null;
+  const heartbeatIntervalMs = Math.max(1000, Math.floor(leaseTtlMs / 3));
   const deadline = Date.now() + Math.max(0, waitMs);
 
+  let highestObservedEpoch = 0;
+  try {
+    const epochParsed = JSON.parse(await fsp.readFile(epochPath, "utf8"));
+    if (Number.isInteger(epochParsed?.fencingEpoch) && epochParsed.fencingEpoch > highestObservedEpoch) {
+      highestObservedEpoch = epochParsed.fencingEpoch;
+    }
+  } catch {
+    // No monotonic epoch file yet
+  }
+
   while (true) {
+    if (typeof isShuttingDown === "function" && isShuttingDown()) {
+      const abortError = new Error("Volume lock acquisition aborted during shutdown.");
+      abortError.code = "GATEWAY_SHUTTING_DOWN";
+      throw abortError;
+    }
+
+    try {
+      const existingRaw = await fsp.readFile(lockPath, "utf8");
+      const existingParsed = JSON.parse(existingRaw);
+      if (Number.isInteger(existingParsed?.fencingEpoch) && existingParsed.fencingEpoch > highestObservedEpoch) {
+        highestObservedEpoch = existingParsed.fencingEpoch;
+      }
+    } catch {
+      // No valid prior lock
+    }
+
     const now = Date.now();
+    const fencingEpoch = highestObservedEpoch + 1;
     const lockPayload = {
       ownerToken,
+      fencingEpoch,
       pid: process.pid,
       hostname,
+      ...(bootId ? { bootId } : {}),
+      ...(replicaId ? { replicaId } : {}),
+      ...(deploymentId ? { deploymentId } : {}),
+      leaseTtlMs,
+      heartbeatIntervalMs,
       acquiredAt: new Date(now).toISOString(),
       heartbeatAt: new Date(now).toISOString(),
       expiresAt: now + leaseTtlMs,
@@ -239,26 +321,55 @@ export async function acquireGatewayVolumeLock(
     try {
       const fd = await fsp.open(lockPath, "wx", 0o600);
       await fd.writeFile(JSON.stringify(lockPayload, null, 2), "utf8");
+      try {
+        await fd.sync();
+      } catch {
+        // Ignore on filesystems without fsync
+      }
       await fd.close();
-      return createLockHandle(lockPath, lockPayload, leaseTtlMs);
+      await atomicWriteJsonAsync(
+        epochPath,
+        { fencingEpoch, updatedAt: lockPayload.acquiredAt },
+        { track: false },
+      ).catch(() => {});
+      await fsyncDirectoryBestEffort(sessionsRoot);
+      return createLockHandle(lockPath, lockPayload, leaseTtlMs, { onLeaseLost });
     } catch (err) {
       if (err?.code !== "EEXIST") throw err;
 
       let existing = null;
+      let existingCorrupt = false;
       try {
         existing = JSON.parse(await fsp.readFile(lockPath, "utf8"));
-      } catch {
-        // Corrupt/half-written lock file: recover if aged or retry briefly
+        if (Number.isInteger(existing?.fencingEpoch) && existing.fencingEpoch > highestObservedEpoch) {
+          highestObservedEpoch = existing.fencingEpoch;
+        }
+      } catch (readErr) {
+        if (readErr?.code !== "ENOENT") {
+          existingCorrupt = true;
+        } else {
+          continue;
+        }
       }
 
-      const staleByTime = !existing?.expiresAt || existing.expiresAt <= Date.now();
+      const staleByTime = !existingCorrupt && (!existing?.expiresAt || Number(existing.expiresAt) <= Date.now());
       const sameHostDeadPid =
+        !existingCorrupt &&
         existing?.hostname === hostname &&
         Number.isInteger(existing?.pid) &&
         existing.pid !== process.pid &&
         !isProcessAlive(existing.pid);
 
-      if ((staleByTime && allowForceTakeoverAfterStale) || sameHostDeadPid) {
+      // If lock file itself was left truncated on disk, preserve/clear only if older than 2s
+      let staleCorrupt = false;
+      if (existingCorrupt) {
+        const st = await fsp.stat(lockPath).catch(() => null);
+        if (!st || Date.now() - st.mtimeMs > 2000) {
+          staleCorrupt = true;
+        }
+      }
+
+      if ((staleByTime && allowForceTakeoverAfterStale) || sameHostDeadPid || staleCorrupt) {
         try {
           await fsp.unlink(lockPath);
         } catch {}
@@ -267,7 +378,7 @@ export async function acquireGatewayVolumeLock(
 
       if (Date.now() >= deadline) {
         const holder = existing
-          ? `pid=${existing.pid} host=${existing.hostname} expiresAt=${new Date(existing.expiresAt).toISOString()}`
+          ? `pid=${existing.pid} host=${existing.hostname} epoch=${existing.fencingEpoch || 0} expiresAt=${new Date(existing.expiresAt).toISOString()}`
           : "unknown holder";
         const lockError = new Error(
           `Exclusive WhatsApp sessions lock held by another active gateway instance (${holder}). Ensure single replica deployment.`,
@@ -281,55 +392,118 @@ export async function acquireGatewayVolumeLock(
   }
 }
 
-function createLockHandle(lockPath, initialPayload, leaseTtlMs) {
+function createLockHandle(lockPath, initialPayload, leaseTtlMs, { onLeaseLost = null } = {}) {
   let released = false;
+  let ownershipLost = false;
   let currentExpiresAt = initialPayload.expiresAt;
-  const { ownerToken } = initialPayload;
+  let consecutiveRenewFailures = 0;
+  const { ownerToken, fencingEpoch } = initialPayload;
+  const heartbeatIntervalMs =
+    initialPayload.heartbeatIntervalMs || Math.max(1000, Math.floor(leaseTtlMs / 3));
+
+  const markOwnershipLost = (reason) => {
+    if (ownershipLost || released) return;
+    ownershipLost = true;
+    globalThis.clearInterval(timer);
+    if (typeof onLeaseLost === "function") {
+      try {
+        onLeaseLost(reason);
+      } catch {
+        // Never allow callback exceptions inside timer
+      }
+    }
+  };
 
   const isOwned = () => {
-    if (released) return false;
+    if (released || ownershipLost) return false;
+    if (Date.now() >= currentExpiresAt) {
+      markOwnershipLost("lease_expired");
+      return false;
+    }
     try {
       const disk = JSON.parse(fs.readFileSync(lockPath, "utf8"));
-      return disk?.ownerToken === ownerToken;
+      if (
+        disk?.ownerToken !== ownerToken ||
+        disk?.fencingEpoch !== fencingEpoch ||
+        !Number.isFinite(Number(disk?.expiresAt)) ||
+        Number(disk.expiresAt) <= Date.now()
+      ) {
+        markOwnershipLost("fencing_mismatch");
+        return false;
+      }
+      return true;
     } catch {
+      markOwnershipLost("lock_unreadable");
       return false;
     }
   };
 
   const renew = async () => {
-    if (released) return false;
+    if (released || ownershipLost) return false;
+    const renewStartedAt = Date.now();
+    if (renewStartedAt >= currentExpiresAt) {
+      markOwnershipLost("lease_expired_before_renew");
+      return false;
+    }
+
     try {
       const disk = JSON.parse(await fsp.readFile(lockPath, "utf8"));
-      if (disk?.ownerToken !== ownerToken) return false;
-      const now = Date.now();
-      currentExpiresAt = now + leaseTtlMs;
+      if (disk?.ownerToken !== ownerToken || disk?.fencingEpoch !== fencingEpoch) {
+        markOwnershipLost("lock_preempted");
+        return false;
+      }
+
+      const nextExpiresAt = renewStartedAt + leaseTtlMs;
       await atomicWriteJsonAsync(
         lockPath,
         {
           ...disk,
-          heartbeatAt: new Date(now).toISOString(),
-          expiresAt: currentExpiresAt,
+          heartbeatAt: new Date(renewStartedAt).toISOString(),
+          expiresAt: nextExpiresAt,
         },
         { track: false },
       );
+
+      // Verify our epoch still stands on disk immediately after rename
+      const afterWrite = JSON.parse(await fsp.readFile(lockPath, "utf8"));
+      if (afterWrite?.ownerToken !== ownerToken || afterWrite?.fencingEpoch !== fencingEpoch) {
+        markOwnershipLost("lock_preempted_during_renew");
+        return false;
+      }
+
+      currentExpiresAt = nextExpiresAt;
+      consecutiveRenewFailures = 0;
       return true;
     } catch {
+      consecutiveRenewFailures += 1;
+      if (Date.now() >= currentExpiresAt - Math.min(1500, Math.floor(leaseTtlMs / 4))) {
+        markOwnershipLost(`renewal_failed_before_expiry:${consecutiveRenewFailures}`);
+      }
       return false;
     }
   };
 
   const timer = globalThis.setInterval(() => {
+    if (!released && !ownershipLost && Date.now() >= currentExpiresAt - Math.min(1000, Math.floor(leaseTtlMs / 5))) {
+      void renew().then((ok) => {
+        if (!ok && Date.now() >= currentExpiresAt) {
+          markOwnershipLost("heartbeat_missed_deadline");
+        }
+      });
+      return;
+    }
     void renew();
-  }, Math.max(2000, Math.floor(leaseTtlMs / 3)));
+  }, heartbeatIntervalMs);
   timer.unref?.();
 
   const release = async () => {
     if (released) return;
     released = true;
     globalThis.clearInterval(timer);
+    if (ownershipLost) return;
     try {
       const disk = JSON.parse(await fsp.readFile(lockPath, "utf8"));
-      if (disk?.ownerToken === ownerToken) {
+      if (disk?.ownerToken === ownerToken && disk?.fencingEpoch === fencingEpoch) {
         await fsp.unlink(lockPath);
       }
     } catch {}
@@ -337,9 +511,13 @@ function createLockHandle(lockPath, initialPayload, leaseTtlMs) {
 
   return {
     ownerToken,
+    fencingEpoch,
     lockPath,
     get expiresAt() {
       return currentExpiresAt;
+    },
+    get ownershipLost() {
+      return ownershipLost;
     },
     isOwned,
     renew,
@@ -382,29 +560,27 @@ export async function createSafeMultiFileAuthState(
     }
   };
 
-  const writeDataDirect = async (data, file) => {
+  const writeDataUnlocked = async (data, file, { checkWritable = true } = {}) => {
     const fileName = fixAuthFileName(file);
     const filePath = path.join(resolvedFolder, fileName);
     const mutex = getAuthFileLock(filePath);
-    return trackAuthOp(
-      mutex.runExclusive(async () => {
-        if (!assertWritable()) return;
-        try {
-          await atomicWriteJsonAsync(filePath, data, {
-            replacer: BufferJSON.replacer,
-            spaces: 0,
-            folder: resolvedFolder,
-          });
-        } catch (err) {
-          reportFailure(err, fileName);
-          throw err;
-        }
-      }),
-      resolvedFolder,
-    );
+    return mutex.runExclusive(async () => {
+      if (checkWritable && !assertWritable()) return;
+      try {
+        await atomicWriteJsonAsync(filePath, data, {
+          replacer: BufferJSON.replacer,
+          spaces: 0,
+          folder: resolvedFolder,
+          track: false,
+        });
+      } catch (err) {
+        reportFailure(err, fileName);
+        throw err;
+      }
+    });
   };
 
-  const readData = async (file, { requiredClean = true } = {}) => {
+  const readDataUnlocked = async (file, { requiredClean = true } = {}) => {
     const fileName = fixAuthFileName(file);
     const filePath = path.join(resolvedFolder, fileName);
     const mutex = getAuthFileLock(filePath);
@@ -429,75 +605,132 @@ export async function createSafeMultiFileAuthState(
     });
   };
 
-  const removeDataDirect = async (file) => {
+  const removeDataUnlocked = async (file, { checkWritable = true } = {}) => {
     const fileName = fixAuthFileName(file);
     const filePath = path.join(resolvedFolder, fileName);
     const mutex = getAuthFileLock(filePath);
-    return trackAuthOp(
-      mutex.runExclusive(async () => {
-        if (!assertWritable()) return;
-        try {
-          await fsp.unlink(filePath);
-        } catch (err) {
-          if (err?.code !== "ENOENT") {
-            reportFailure(err, fileName);
-            throw err;
-          }
-        }
-      }),
-      resolvedFolder,
-    );
-  };
-
-  // Recover any interrupted multi-key transaction journals before loading creds/keys
-  const existingEntries = await fsp.readdir(resolvedFolder).catch(() => []);
-  const pendingJournals = existingEntries
-    .filter((name) => name.startsWith(".tx-journal.") && name.endsWith(".json"))
-    .sort();
-  for (const journalName of pendingJournals) {
-    const journalPath = path.join(resolvedFolder, journalName);
-    try {
-      const journal = JSON.parse(await fsp.readFile(journalPath, "utf8"), BufferJSON.reviver);
-      if (Array.isArray(journal?.operations)) {
-        for (const op of journal.operations) {
-          if (op?.action === "write" && op.file) {
-            await writeDataDirect(op.value, op.file);
-          } else if (op?.action === "delete" && op.file) {
-            await removeDataDirect(op.file);
-          }
+    return mutex.runExclusive(async () => {
+      if (checkWritable && !assertWritable()) return;
+      try {
+        await fsp.unlink(filePath);
+      } catch (err) {
+        if (err?.code !== "ENOENT") {
+          reportFailure(err, fileName);
+          throw err;
         }
       }
-      await fsp.unlink(journalPath).catch(() => {});
-    } catch (journalErr) {
-      const backup = await preserveCorruptFileAsync(journalPath);
-      await fsp.unlink(journalPath).catch(() => {});
-      console.warn(
-        `[SafeAuth] Preserved incomplete journal ${journalName}${backup ? ` at ${path.basename(backup)}` : ""}:`,
-        journalErr?.message || journalErr,
-      );
-    }
-  }
+    });
+  };
 
-  const existingCreds = await readData("creds.json", { requiredClean: true });
+  const applyJournalOperations = async (operations, { checkWritable = false } = {}) => {
+    for (const op of operations) {
+      if (op?.action === "write" && op.file) {
+        await writeDataUnlocked(op.value, op.file, { checkWritable });
+      } else if (op?.action === "delete" && op.file) {
+        await removeDataUnlocked(op.file, { checkWritable });
+      }
+    }
+    await fsyncDirectoryBestEffort(resolvedFolder);
+  };
+
+  // Recover interrupted multi-key transaction journals and sweep stale temp files cleanly under batchMutex
+  await flushPendingAuthWrites(resolvedFolder);
+  await trackAuthOp(
+    batchMutex.runExclusive(async () => {
+      const existingEntries = await fsp.readdir(resolvedFolder).catch(() => []);
+
+      // Clean leftover orphaned temp files from an ungraceful container crash
+      for (const entryName of existingEntries) {
+        if (entryName.includes(".tmp.")) {
+          await fsp.unlink(path.join(resolvedFolder, entryName)).catch(() => {});
+        }
+      }
+
+      const journalCandidates = existingEntries
+        .filter((name) => name.startsWith(".tx-journal.") && name.endsWith(".json"))
+        .map((name) => {
+          const journalPath = path.join(resolvedFolder, name);
+          return { name, journalPath };
+        });
+
+      const parsedJournals = [];
+      for (const candidate of journalCandidates) {
+        try {
+          const raw = await fsp.readFile(candidate.journalPath, "utf8");
+          const journal = JSON.parse(raw, BufferJSON.reviver);
+          if (!Array.isArray(journal?.operations)) {
+            throw new Error("Malformed journal operations array");
+          }
+          if (journal.checksum) {
+            const expectedChecksum = computeOperationsChecksum(journal.operations, BufferJSON);
+            if (journal.checksum !== expectedChecksum) {
+              throw new Error("Journal checksum mismatch");
+            }
+          }
+          parsedJournals.push({
+            ...candidate,
+            journal,
+            createdAtMs:
+              Number.isFinite(Number(journal.createdAtMs))
+                ? Number(journal.createdAtMs)
+                : Date.parse(journal.createdAt || "") || 0,
+            txSeq: Number(journal.txSequence || 0),
+          });
+        } catch (journalErr) {
+          const backup = await preserveCorruptFileAsync(candidate.journalPath);
+          await fsp.unlink(candidate.journalPath).catch(() => {});
+          reportFailure(journalErr, candidate.name);
+          console.warn(
+            `[SafeAuth] Preserved incomplete journal ${candidate.name}${backup ? ` at ${path.basename(backup)}` : ""}:`,
+            journalErr?.message || journalErr,
+          );
+        }
+      }
+
+      parsedJournals.sort(
+        (a, b) =>
+          a.createdAtMs - b.createdAtMs ||
+          a.txSeq - b.txSeq ||
+          a.name.localeCompare(b.name),
+      );
+
+      for (const item of parsedJournals) {
+        if (!assertWritable()) {
+          throw new Error("Cannot recover Signal auth journals while storage ownership is fenced");
+        }
+        await applyJournalOperations(item.journal.operations, { checkWritable: false });
+        await fsp.unlink(item.journalPath).catch((err) => {
+          if (err?.code !== "ENOENT") throw err;
+        });
+        await fsyncDirectoryBestEffort(resolvedFolder);
+      }
+    }),
+    resolvedFolder,
+  );
+
+  const existingCreds = await batchMutex.runExclusive(() =>
+    readDataUnlocked("creds.json", { requiredClean: true }),
+  );
   const creds = existingCreds || initAuthCreds();
 
   return {
     state: {
       creds,
       keys: {
-        get: async (type, ids) => {
-          const data = {};
-          await Promise.all(
-            ids.map(async (id) => {
-              let value = await readData(`${type}-${id}.json`, { requiredClean: true });
-              if (type === "app-state-sync-key" && value) {
-                value = proto.Message.AppStateSyncKeyData.fromObject(value);
-              }
-              data[id] = value;
-            }),
-          );
-          return data;
-        },
+        get: async (type, ids) =>
+          batchMutex.runExclusive(async () => {
+            const data = {};
+            await Promise.all(
+              ids.map(async (id) => {
+                let value = await readDataUnlocked(`${type}-${id}.json`, { requiredClean: true });
+                if (type === "app-state-sync-key" && value) {
+                  value = proto.Message.AppStateSyncKeyData.fromObject(value);
+                }
+                data[id] = value;
+              }),
+            );
+            return data;
+          }),
         set: async (data) => {
           const operations = [];
           for (const category in data) {
@@ -513,27 +746,34 @@ export async function createSafeMultiFileAuthState(
 
           return trackAuthOp(
             batchMutex.runExclusive(async () => {
+              // Fence strictly BEFORE writing journal or mutating any key file (never abort half-way)
               if (!assertWritable()) return;
-              const batchId = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+              const batchId = nextBatchId();
+              const txSeq = txSequenceCounter;
+              const createdAtMs = Date.now();
               const journalPath = path.join(resolvedFolder, `.tx-journal.${batchId}.json`);
+              const journalPayload = {
+                version: 2,
+                batchId,
+                txSequence: txSeq,
+                createdAtMs,
+                createdAt: new Date(createdAtMs).toISOString(),
+                checksum: computeOperationsChecksum(operations, BufferJSON),
+                operations,
+              };
               await atomicWriteJsonAsync(
                 journalPath,
-                { version: 1, batchId, createdAt: new Date().toISOString(), operations },
-                { replacer: BufferJSON.replacer, spaces: 0, folder: resolvedFolder },
+                journalPayload,
+                { replacer: BufferJSON.replacer, spaces: 0, folder: resolvedFolder, track: false },
               );
               try {
-                for (const op of operations) {
-                  if (!assertWritable()) {
-                    await fsp.unlink(journalPath).catch(() => {});
-                    return;
-                  }
-                  if (op.action === "write") {
-                    await writeDataDirect(op.value, op.file);
-                  } else {
-                    await removeDataDirect(op.file);
-                  }
-                }
-                await fsp.unlink(journalPath).catch(() => {});
+                // Once committed to the atomic journal, apply the full batch deterministically
+                // so a multi-key update is never left half-written without its recovery journal.
+                await applyJournalOperations(operations, { checkWritable: false });
+                await fsp.unlink(journalPath).catch((unlinkErr) => {
+                  if (unlinkErr?.code !== "ENOENT") throw unlinkErr;
+                });
+                await fsyncDirectoryBestEffort(resolvedFolder);
               } catch (err) {
                 reportFailure(err, `.tx-journal.${batchId}`);
                 throw err;
@@ -544,7 +784,11 @@ export async function createSafeMultiFileAuthState(
         },
       },
     },
-    saveCreds: async () => writeDataDirect(creds, "creds.json"),
+    saveCreds: async () =>
+      trackAuthOp(
+        batchMutex.runExclusive(async () => writeDataUnlocked(creds, "creds.json", { checkWritable: true })),
+        resolvedFolder,
+      ),
   };
 }
 
@@ -552,7 +796,10 @@ export async function createSafeMultiFileAuthState(
  * Persistent atomic send-idempotency store to prevent duplicate WhatsApp deliveries
  * across CRM timeouts, proxy 502 retries, or concurrent requests.
  */
-export function createIdempotencyStore(storePath, { ttlMs = 24 * 60 * 60 * 1000, maxEntries = 2000 } = {}) {
+export function createIdempotencyStore(
+  storePath,
+  { ttlMs = 24 * 60 * 60 * 1000, maxEntries = 2000, canWrite = null } = {},
+) {
   const writeMutex = new Mutex();
   const inFlight = new Map();
   let cache = null;
@@ -590,10 +837,12 @@ export function createIdempotencyStore(storePath, { ttlMs = 24 * 60 * 60 * 1000,
 
   async function persist() {
     return writeMutex.runExclusive(async () => {
+      if (typeof canWrite === "function" && !canWrite()) return false;
       prune();
       const map = load();
       const entries = Object.fromEntries(map.entries());
       await atomicWriteJsonAsync(storePath, { version: 1, entries }, { spaces: 0, track: false });
+      return true;
     });
   }
 
@@ -694,7 +943,14 @@ export function createIdempotencyStore(storePath, { ttlMs = 24 * 60 * 60 * 1000,
         }
       }
     },
-    async flush() {
+    async flush({ waitInFlightMs = 4000 } = {}) {
+      if (inFlight.size > 0 && waitInFlightMs > 0) {
+        const pending = [...inFlight.values()].map((entry) => entry.promise);
+        await Promise.race([
+          Promise.allSettled(pending),
+          new Promise((resolve) => setTimeout(resolve, waitInFlightMs)),
+        ]);
+      }
       await persist();
     },
   };

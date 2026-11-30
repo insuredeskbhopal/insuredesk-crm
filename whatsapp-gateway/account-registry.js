@@ -8,8 +8,22 @@ const ACCOUNT_ID_REGEX = /^[a-zA-Z0-9_-]{3,50}$/;
 let registryFilePath = null;
 let registryRootDir = null;
 let memoryRegistry = null;
+let registryWriteGuard = null;
+
+export function setRegistryWriteGuard(guardFn) {
+  registryWriteGuard = typeof guardFn === "function" ? guardFn : null;
+}
+
+function canWriteRegistry() {
+  return typeof registryWriteGuard !== "function" || Boolean(registryWriteGuard());
+}
 
 function writeRegistry(filePath, data) {
+  if (!canWriteRegistry()) {
+    throw Object.assign(new Error("Registry write blocked: gateway volume ownership lock not held"), {
+      code: "VOLUME_WRITE_FENCED",
+    });
+  }
   atomicWriteJsonSync(filePath, data, 2);
 }
 
@@ -54,7 +68,7 @@ export function backupRegistryAndMetadata(sessionsRoot, { maxSnapshots = 3 } = {
   }
 }
 
-export function initAccountRegistry(sessionsRoot) {
+export function initAccountRegistry(sessionsRoot, { createBackup = true } = {}) {
   registryRootDir = sessionsRoot;
   registryFilePath = path.join(sessionsRoot, "accounts.json");
 
@@ -91,7 +105,9 @@ export function initAccountRegistry(sessionsRoot) {
         },
       },
     };
-    writeRegistry(registryFilePath, memoryRegistry);
+    if (canWriteRegistry()) {
+      writeRegistry(registryFilePath, memoryRegistry);
+    }
   }
 
   // Ensure insuredesk_session is always registered
@@ -104,16 +120,22 @@ export function initAccountRegistry(sessionsRoot) {
       createdAt: new Date().toISOString(),
       lastSeenAt: null,
     };
-    writeRegistry(registryFilePath, memoryRegistry);
+    if (canWriteRegistry()) {
+      writeRegistry(registryFilePath, memoryRegistry);
+    }
   }
 
   // Validate activeAccountId points to an existing account
   if (!memoryRegistry.accounts[memoryRegistry.activeAccountId]) {
     memoryRegistry.activeAccountId = "insuredesk_session";
-    writeRegistry(registryFilePath, memoryRegistry);
+    if (canWriteRegistry()) {
+      writeRegistry(registryFilePath, memoryRegistry);
+    }
   }
 
-  backupRegistryAndMetadata(registryRootDir);
+  if (createBackup && canWriteRegistry()) {
+    backupRegistryAndMetadata(registryRootDir);
+  }
   return memoryRegistry;
 }
 
@@ -185,8 +207,12 @@ export function updateAccount(accountId, updates = {}) {
     ownerName: current.ownerName,
     lastSeenAt: new Date().toISOString(),
   };
+  if (!canWriteRegistry()) return current;
+  writeRegistry(registryFilePath, {
+    ...memoryRegistry,
+    accounts: { ...memoryRegistry.accounts, [accountId]: updated },
+  });
   memoryRegistry.accounts[accountId] = updated;
-  writeRegistry(registryFilePath, memoryRegistry);
   return updated;
 }
 

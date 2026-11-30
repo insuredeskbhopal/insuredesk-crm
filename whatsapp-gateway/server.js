@@ -17,6 +17,8 @@ import {
   listAllAccountsWithStatus,
   startAllAccounts,
   shutdownAllSessions,
+  ensureGatewayVolumeLock,
+  registerVolumeLossHandler,
   getSentIdempotencyStatus,
   getGatewayVolumeLockStatus,
   getGatewayMetrics,
@@ -86,10 +88,15 @@ app.get(["/health", "/healthz"], (_req, res) => {
     storageWritable = false;
   }
   const lockStatus = getGatewayVolumeLockStatus();
-  res.status(storageWritable ? 200 : 503).json({
-    success: storageWritable,
+  const lockHealthy = !lockStatus.required || (lockStatus.owned && !lockStatus.fenced);
+  const healthy = storageWritable && lockHealthy;
+  res.status(healthy ? 200 : 503).json({
+    success: healthy,
     storageWritable,
     volumeLockActive: lockStatus.active,
+    volumeLockOwned: lockStatus.owned,
+    volumeFenced: lockStatus.fenced,
+    fencingEpoch: lockStatus.fencingEpoch,
     commitSha:
       process.env.RAILWAY_GIT_COMMIT_SHA || process.env.GIT_COMMIT_SHA || "unknown",
     uptime: process.uptime(),
@@ -502,11 +509,18 @@ export function gracefulShutdown(signal, exitCode = 0) {
 
   shutdownPromise = (async () => {
     try {
-      await new Promise((resolve) => {
-        if (!httpServer) return resolve();
-        httpServer.close(() => resolve());
-        httpServer.closeIdleConnections?.();
-      });
+      await Promise.race([
+        new Promise((resolve) => {
+          if (!httpServer) return resolve();
+          httpServer.close(() => resolve());
+          httpServer.closeIdleConnections?.();
+        }),
+        new Promise((resolve) => {
+          const timer = setTimeout(resolve, 3000);
+          timer.unref?.();
+        }),
+      ]);
+      httpServer?.closeAllConnections?.();
     } catch (err) {
       console.warn("[Gateway] HTTP server close notice:", sanitizeErrorMessage(err));
     }
@@ -528,6 +542,10 @@ export function gracefulShutdown(signal, exitCode = 0) {
 if (process.env.VITEST !== "true") {
   process.on("SIGTERM", () => void gracefulShutdown("SIGTERM", 0));
   process.on("SIGINT", () => void gracefulShutdown("SIGINT", 0));
+  registerVolumeLossHandler((reason) => {
+    console.error(`[Gateway] Volume lock lost (${reason}); initiating shutdown.`);
+    void gracefulShutdown("VOLUME_LOCK_LOST", 1);
+  });
 
   process.on("unhandledRejection", (reason) => {
     const message = sanitizeErrorMessage(reason, "Unhandled Promise Rejection");
@@ -549,6 +567,14 @@ if (process.env.VITEST !== "true") {
     void gracefulShutdown("uncaughtException", 1);
   });
 
+  // ---- Acquire exclusive volume lease BEFORE exposing HTTP listener ----
+  try {
+    await ensureGatewayVolumeLock();
+  } catch (lockErr) {
+    console.error("[Gateway] Failed to acquire exclusive sessions volume lock:", sanitizeErrorMessage(lockErr));
+    process.exit(1);
+  }
+
   // ---- Start Server ----
   httpServer = app.listen(PORT, HOST, async () => {
     const boundPort = httpServer?.address?.()?.port ?? PORT;
@@ -562,6 +588,7 @@ if (process.env.VITEST !== "true") {
       await startAllAccounts();
     } catch (err) {
       console.error("[Gateway] Failed to initialize accounts:", sanitizeErrorMessage(err));
+      void gracefulShutdown("STARTUP_FAILURE", 1);
     }
   });
 }

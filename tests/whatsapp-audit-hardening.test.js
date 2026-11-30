@@ -247,7 +247,7 @@ describe("WhatsApp System Audit Hardening Regression Suite (WA-001..WA-033)", ()
     await manager.shutdownAllSessions();
     if (prevSessionsDir !== undefined) process.env.WHATSAPP_GATEWAY_SESSIONS_DIR = prevSessionsDir;
     else delete process.env.WHATSAPP_GATEWAY_SESSIONS_DIR;
-    vi.doUnmock("@whiskeysockets/baileys");
+    vi.doUnmock("../whatsapp-gateway/node_modules/@whiskeysockets/baileys/lib/index.js");
   });
 
   it("WA-008, WA-009, WA-011, WA-028: queue capacity clamp, permanent error fast-fail, backoff scheduling, non-birthday image safety, and per-account circuit isolation", async () => {
@@ -556,4 +556,276 @@ describe("WhatsApp System Audit Hardening Regression Suite (WA-001..WA-033)", ()
     vi.doUnmock("@/lib/whatsapp/queue-manager");
     vi.doUnmock("@/lib/renewals/auto-lost");
   });
+
+  it("enforces checksummed journal chronological recovery, temp cleanup, monotonic fencingEpoch, and preemption fencing", async () => {
+    vi.resetModules();
+    vi.doUnmock("../whatsapp-gateway/node_modules/@whiskeysockets/baileys/lib/index.js");
+    const { createHash } = await import("node:crypto");
+    const { acquireGatewayVolumeLock, createSafeMultiFileAuthState } = await import(
+      "../whatsapp-gateway/safe-store.js"
+    );
+    const Baileys = await import("../whatsapp-gateway/node_modules/@whiskeysockets/baileys/lib/index.js");
+
+    const sessionDir = mkTempDir("journal-order-");
+    const ops1 = [{ action: "write", file: "session-peer-z.json", value: Buffer.from("older-state") }];
+    const ops2 = [{ action: "write", file: "session-peer-z.json", value: Buffer.from("newer-state") }];
+    const checksum1 = createHash("sha256")
+      .update(JSON.stringify(ops1, Baileys.BufferJSON.replacer))
+      .digest("hex");
+    const checksum2 = createHash("sha256")
+      .update(JSON.stringify(ops2, Baileys.BufferJSON.replacer))
+      .digest("hex");
+
+    // Deliberately name the NEWER journal lexicographically FIRST to verify txSequence/createdAtMs wins
+    fs.writeFileSync(
+      path.join(sessionDir, ".tx-journal.000-newer-hex.json"),
+      JSON.stringify(
+        {
+          version: 2,
+          batchId: "000-newer-hex",
+          txSequence: 2,
+          createdAtMs: 1796000000000,
+          checksum: checksum2,
+          operations: ops2,
+        },
+        Baileys.BufferJSON.replacer,
+      ),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(sessionDir, ".tx-journal.999-older-hex.json"),
+      JSON.stringify(
+        {
+          version: 2,
+          batchId: "999-older-hex",
+          txSequence: 1,
+          createdAtMs: 1796000000000,
+          checksum: checksum1,
+          operations: ops1,
+        },
+        Baileys.BufferJSON.replacer,
+      ),
+      "utf8",
+    );
+    // Checksum-tampered journal + orphan temp file
+    fs.writeFileSync(
+      path.join(sessionDir, ".tx-journal.tampered.json"),
+      JSON.stringify({ version: 2, checksum: "bad000", operations: ops1 }),
+      "utf8",
+    );
+    fs.writeFileSync(path.join(sessionDir, "creds.json.tmp.99999.123.abcd"), "{partial", "utf8");
+
+    const failures = [];
+    const recovered = await createSafeMultiFileAuthState(sessionDir, {
+      initAuthCreds: Baileys.initAuthCreds,
+      BufferJSON: Baileys.BufferJSON,
+      proto: Baileys.proto,
+      onWriteFailure: (_err, file) => failures.push(file),
+    });
+    const keys = await recovered.state.keys.get("session", ["peer-z"]);
+    expect(Buffer.from(keys["peer-z"]).toString("utf8")).toBe("newer-state");
+    expect(fs.existsSync(path.join(sessionDir, "creds.json.tmp.99999.123.abcd"))).toBe(false);
+    expect(failures).toContain(".tx-journal.tampered.json");
+    expect(fs.readdirSync(sessionDir).some((f) => f.startsWith(".tx-journal.tampered.json.corrupt."))).toBe(true);
+
+    // Fencing epoch increment + preemption detection
+    const lockRoot = mkTempDir("fence-epoch-");
+    const lostReasons = [];
+    const lock1 = await acquireGatewayVolumeLock(lockRoot, {
+      leaseTtlMs: 2000,
+      waitMs: 50,
+      onLeaseLost: (reason) => lostReasons.push(reason),
+    });
+    expect(lock1.fencingEpoch).toBe(1);
+    expect(lock1.isOwned()).toBe(true);
+
+    // Simulate another owner preempting on disk with epoch 2
+    const preempted = {
+      ownerToken: "other-instance-token",
+      fencingEpoch: 2,
+      pid: 99999,
+      hostname: "other-container",
+      expiresAt: Date.now() + 10000,
+    };
+    fs.writeFileSync(path.join(lockRoot, ".gateway-owner.lock"), JSON.stringify(preempted), "utf8");
+
+    expect(await lock1.renew()).toBe(false);
+    expect(lock1.ownershipLost).toBe(true);
+    expect(lock1.isOwned()).toBe(false);
+    expect(lostReasons).toContain("lock_preempted");
+    // Preempted instance must NEVER overwrite or unlink the new owner's lock
+    await lock1.release();
+    expect(JSON.parse(fs.readFileSync(path.join(lockRoot, ".gateway-owner.lock"), "utf8")).ownerToken).toBe(
+      "other-instance-token",
+    );
+  });
+
+  it("blocks duplicate server.js startup when exclusive volume lock is held and recovers startup failures for paired accounts", async () => {
+    const { spawn } = await import("node:child_process");
+    const { acquireGatewayVolumeLock } = await import("../whatsapp-gateway/safe-store.js");
+
+    // 1. Live heartbeating owner blocks duplicate server.js startup with non-zero exit code 1
+    const lockedRoot = mkTempDir("server-lock-block-");
+    const activeLock = await acquireGatewayVolumeLock(lockedRoot, { leaseTtlMs: 3000, waitMs: 50 });
+    const spawnRes = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ["server.js"], {
+        cwd: path.join(process.cwd(), "whatsapp-gateway"),
+        env: {
+          ...process.env,
+          PORT: "0",
+          WHATSAPP_GATEWAY_HOST: "127.0.0.1",
+          WHATSAPP_GATEWAY_SESSIONS_DIR: lockedRoot,
+          WHATSAPP_GATEWAY_API_KEY: "test-key",
+          WHATSAPP_GATEWAY_LOCK_LEASE_MS: "3000",
+          WHATSAPP_GATEWAY_LOCK_WAIT_MS: "500",
+          VITEST: "false",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (d) => { stdout += d.toString(); });
+      child.stderr.on("data", (d) => { stderr += d.toString(); });
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        reject(new Error(`Duplicate server.js did not exit promptly. stderr=${stderr}`));
+      }, 8000);
+      child.once("exit", (code) => {
+        globalThis.clearTimeout(timer);
+        resolve({ status: code, stdout, stderr });
+      });
+    });
+    await activeLock.release();
+    expect(spawnRes.status).toBe(1);
+    expect(spawnRes.stderr).toContain("Failed to acquire exclusive sessions volume lock");
+
+    // 1b. After an ungraceful crash (lock left behind without heartbeat), restart self-heals once lease expires
+    const crashedRoot = mkTempDir("server-crash-rec-");
+    const staleLock = await acquireGatewayVolumeLock(crashedRoot, { leaseTtlMs: 600, waitMs: 50 });
+    // Simulate process death by clearing heartbeat timer in lock payload directly (without calling release())
+    fs.writeFileSync(
+      staleLock.lockPath,
+      JSON.stringify({
+        ownerToken: "crashed-old-container",
+        fencingEpoch: 4,
+        pid: 1,
+        hostname: "dead-container-xyz",
+        expiresAt: Date.now() + 300,
+      }),
+      "utf8",
+    );
+    await new Promise((r) => setTimeout(r, 400));
+    const recoveredChild = spawn(process.execPath, ["server.js"], {
+      cwd: path.join(process.cwd(), "whatsapp-gateway"),
+      env: {
+        ...process.env,
+        PORT: "0",
+        WHATSAPP_GATEWAY_HOST: "127.0.0.1",
+        WHATSAPP_GATEWAY_SESSIONS_DIR: crashedRoot,
+        WHATSAPP_GATEWAY_API_KEY: "test-key",
+        WHATSAPP_GATEWAY_LOCK_LEASE_MS: "2000",
+        WHATSAPP_GATEWAY_LOCK_WAIT_MS: "3000",
+        VITEST: "false",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    try {
+      const boundPort = await new Promise((resolve, reject) => {
+        let out = "";
+        const timer = setTimeout(() => reject(new Error(`Recovered server failed to bind: ${out}`)), 8000);
+        recoveredChild.stdout.on("data", (d) => {
+          out += d.toString();
+          const m = out.match(/Listening on http:\/\/127\.0\.0\.1:(\d+)/);
+          if (m) {
+            globalThis.clearTimeout(timer);
+            resolve(Number(m[1]));
+          }
+        });
+        recoveredChild.stderr.on("data", (d) => { out += d.toString(); });
+      });
+      const health = await fetch(`http://127.0.0.1:${boundPort}/health`).then((r) => r.json());
+      expect(health.success).toBe(true);
+      expect(health.volumeLockOwned).toBe(true);
+      expect(health.fencingEpoch).toBe(5);
+    } finally {
+      await new Promise((resolve) => {
+        recoveredChild.once("exit", resolve);
+        recoveredChild.kill("SIGTERM");
+      });
+    }
+
+    // 2. Paired account transient startup failure schedules reconnect instead of remaining stuck DISCONNECTED
+    vi.resetModules();
+    vi.useFakeTimers();
+    const gwDir = mkTempDir("gw-startup-rec-");
+    vi.stubEnv("WHATSAPP_GATEWAY_SESSIONS_DIR", gwDir);
+    fs.writeFileSync(
+      path.join(gwDir, "accounts.json"),
+      JSON.stringify({
+        activeAccountId: "acc_paired_retry",
+        accounts: {
+          insuredesk_session: { id: "insuredesk_session", label: "Primary", status: "DISCONNECTED" },
+          acc_paired_retry: { id: "acc_paired_retry", label: "Retry", status: "CONNECTED" },
+        },
+      }),
+    );
+    fs.mkdirSync(path.join(gwDir, "acc_paired_retry"), { recursive: true });
+    fs.writeFileSync(
+      path.join(gwDir, "acc_paired_retry", "creds.json"),
+      JSON.stringify({ registered: true, me: { id: "919800000001@s.whatsapp.net" } }),
+    );
+
+    const sockets = [];
+    const versionMock = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("Transient DNS timeout"))
+      .mockResolvedValue({ version: [2, 3000, 1] });
+    vi.doMock("../whatsapp-gateway/node_modules/@whiskeysockets/baileys/lib/index.js", () => ({
+      default: vi.fn(() => {
+        const events = {};
+        const sock = {
+          events,
+          user: { id: "919800000001:1@s.whatsapp.net" },
+          ev: { on: (n, fn) => { events[n] = fn; }, off: vi.fn(), removeAllListeners: vi.fn() },
+          ws: { on: vi.fn(), close: vi.fn() },
+          end: vi.fn(),
+          logout: vi.fn(() => new Promise(() => {})), // intentionally hung logout promise
+          groupFetchAllParticipating: vi.fn(async () => ({})),
+        };
+        sockets.push(sock);
+        return sock;
+      }),
+      DisconnectReason: { loggedOut: 401, restartRequired: 515 },
+      fetchLatestBaileysVersion: versionMock,
+      useMultiFileAuthState: vi.fn(async () => ({
+        state: { creds: { registered: true, me: { id: "919800000001@s.whatsapp.net" } }, keys: {} },
+        saveCreds: vi.fn(),
+      })),
+      makeCacheableSignalKeyStore: vi.fn((keys) => keys),
+    }));
+    vi.doMock("../whatsapp-gateway/node_modules/qrcode/lib/index.js", () => ({
+      default: { toDataURL: vi.fn(async () => "data:image/png;base64,QR") },
+    }));
+
+    const manager = await import("../whatsapp-gateway/baileys-manager.js");
+    await manager.startAllAccounts();
+    expect(manager.getStatus("acc_paired_retry").state).toBe("RECONNECTING");
+
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(sockets).toHaveLength(1);
+    await sockets[0].events["connection.update"]({ connection: "open" });
+    expect(manager.getStatus("acc_paired_retry").state).toBe("CONNECTED");
+
+    // 3. deleteAccountSession does not hang even if activeSock.logout() never resolves
+    const deletePromise = manager.deleteAccountSession("acc_paired_retry");
+    await vi.advanceTimersByTimeAsync(4500);
+    const delOut = await deletePromise;
+    expect(delOut.success).toBe(true);
+    expect(sockets[0].end).toHaveBeenCalled();
+
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+    vi.doUnmock("../whatsapp-gateway/node_modules/@whiskeysockets/baileys/lib/index.js");
+    vi.doUnmock("../whatsapp-gateway/node_modules/qrcode/lib/index.js");
+  }, 45000);
 });

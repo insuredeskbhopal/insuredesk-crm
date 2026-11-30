@@ -14,6 +14,7 @@ import {
   markStoredGroupActivity,
   removeStoredGroupsForAccount,
   searchStoredGroups,
+  setGroupStoreWriteGuard,
   storeDiscoveredGroups,
 } from "./group-store.js";
 import {
@@ -27,6 +28,7 @@ import {
   updateAccountOwnership,
   removeAccount,
   generateAccountId,
+  setRegistryWriteGuard,
 } from "./account-registry.js";
 import {
   CorruptAuthFileError,
@@ -98,10 +100,41 @@ const MAX_MEDIA_BYTES = 25 * 1024 * 1024;
 const GROUP_JID_PATTERN = /^[a-z0-9._:-]+@g\.us$/i;
 const LID_JID_PATTERN = /^[0-9]{5,25}@lid$/i;
 
-// Initialize Registry on module load
-initAccountRegistry(sessionsRoot);
+const accountLocks = new Map();
+let isShuttingDown = false;
+let isVolumeFenced = false;
+let volumeLockHandle = null;
+let volumeLossHandler = null;
+let cachedWaVersion = null;
+let cachedWaVersionAt = 0;
 
-const idempotencyStore = createIdempotencyStore(path.join(sessionsRoot, "sent-idempotency.json"));
+export function isVolumeLockRequired() {
+  return (
+    (process.env.VITEST !== "true" || process.env.WHATSAPP_GATEWAY_FORCE_VOLUME_LOCK === "true") &&
+    process.env.WHATSAPP_GATEWAY_VOLUME_LOCK !== "false"
+  );
+}
+
+export function isVolumeWritePermitted() {
+  if (isVolumeFenced) return false;
+  if (!isVolumeLockRequired()) return true;
+  return Boolean(volumeLockHandle && volumeLockHandle.isOwned());
+}
+
+export function registerVolumeLossHandler(handler) {
+  volumeLossHandler = typeof handler === "function" ? handler : null;
+}
+
+// Wire fail-closed fencing guards BEFORE reading or creating stores cleanly
+setRegistryWriteGuard(() => isVolumeWritePermitted());
+setGroupStoreWriteGuard(() => isVolumeWritePermitted());
+
+// Initialize Registry read-only if volume lock is required (backup/persist runs after lock acquisition)
+initAccountRegistry(sessionsRoot, { createBackup: !isVolumeLockRequired() });
+
+const idempotencyStore = createIdempotencyStore(path.join(sessionsRoot, "sent-idempotency.json"), {
+  canWrite: () => isVolumeWritePermitted(),
+});
 
 /**
  * Bounded in-memory retry counter cache compatible with Baileys CacheStore interface.
@@ -135,12 +168,6 @@ function createBoundedRetryCache({ maxEntries = 2000, ttlMs = 15 * 60 * 1000 } =
   };
 }
 
-const accountLocks = new Map();
-let isShuttingDown = false;
-let volumeLockHandle = null;
-let cachedWaVersion = null;
-let cachedWaVersionAt = 0;
-
 function withAccountLock(accountId, task) {
   let mutex = accountLocks.get(accountId);
   if (!mutex) {
@@ -148,6 +175,14 @@ function withAccountLock(accountId, task) {
     accountLocks.set(accountId, mutex);
   }
   return mutex.runExclusive(task);
+}
+
+function recordWebhookFailure(accountId, reason) {
+  if (accountId && activeSessions.has(accountId)) {
+    const s = activeSessions.get(accountId);
+    s.webhookFailures = (s.webhookFailures || 0) + 1;
+  }
+  console.warn(`[Webhook][${accountId || "unknown"}] Delivery notice:`, reason);
 }
 
 function getWebhookConfig() {
@@ -171,20 +206,24 @@ async function emitGatewayWebhook(payload) {
       .update(`${timestamp}.${rawBody}`)
       .digest("hex");
 
+    // Sign with HMAC-SHA256 + timestamp only; never transmit the raw shared secret header on the wire
     const response = await fetch(cfg.url, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "x-webhook-secret": cfg.secret,
         "x-webhook-timestamp": timestamp,
         "x-webhook-signature": `sha256=${signature}`,
       },
       body: rawBody,
       signal: AbortSignal.timeout(8000),
     });
-    return response.ok;
+    if (!response.ok) {
+      recordWebhookFailure(payload?.accountId, `HTTP ${response.status}`);
+      return false;
+    }
+    return true;
   } catch (err) {
-    console.warn(`[Webhook][${payload?.accountId || "unknown"}] Delivery notice:`, err?.message || "failed");
+    recordWebhookFailure(payload?.accountId, err?.message || "failed");
     return false;
   }
 }
@@ -444,7 +483,12 @@ function classifyDisconnectStatus(statusCode) {
 }
 
 function scheduleSessionReconnect(targetId, session, gen, statusCode) {
-  if (isShuttingDown || gen !== session.connectionGen || ["PAUSED", "LOGGED_OUT", "AUTH_ERROR", "DELETING", "DELETED"].includes(session.desiredState)) {
+  if (
+    isShuttingDown ||
+    isVolumeFenced ||
+    gen !== session.connectionGen ||
+    ["PAUSED", "LOGGED_OUT", "AUTH_ERROR", "DELETING", "DELETED"].includes(session.desiredState)
+  ) {
     return false;
   }
   if (session.reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
@@ -488,15 +532,26 @@ export async function startConnection(accountId = null, options = {}) {
   const session = getOrCreateSessionState(targetId);
   const sessionDir = path.join(sessionsRoot, targetId);
 
-  if (isShuttingDown) {
-    if (trigger === "manual") throw new Error("Gateway is shutting down");
+  if (isShuttingDown || isVolumeFenced) {
+    if (trigger === "manual") throw new Error("Gateway is shutting down or fenced");
     return null;
   }
 
   return withAccountLock(targetId, async () => {
-    if (isShuttingDown || session.desiredState === "DELETING" || session.desiredState === "DELETED") {
+    if (
+      isShuttingDown ||
+      isVolumeFenced ||
+      session.desiredState === "DELETING" ||
+      session.desiredState === "DELETED"
+    ) {
       if (trigger === "manual") throw new Error("Account is unavailable or gateway is shutting down");
       return null;
+    }
+
+    if (isVolumeLockRequired() && !isVolumeWritePermitted()) {
+      throw Object.assign(new Error("Gateway volume ownership lock is not active"), {
+        code: "GATEWAY_LOCK_REQUIRED",
+      });
     }
 
     const registryAccount = getAccount(targetId);
@@ -511,7 +566,7 @@ export async function startConnection(accountId = null, options = {}) {
       }
     }
 
-    // Startup skips LOGGED_OUT, PAUSED, AUTH_ERROR, FAILED, DELETED, and unpaired accounts
+    // Startup skips LOGGED_OUT, PAUSED, AUTH_ERROR, DELETED, and unpaired accounts
     if (trigger === "startup") {
       if (["LOGGED_OUT", "PAUSED", "AUTH_ERROR"].includes(registryAccount?.status)) {
         session.connectionState = registryAccount.status;
@@ -525,8 +580,11 @@ export async function startConnection(accountId = null, options = {}) {
       }
     }
 
-    // Prevent duplicate concurrent connects
-    if (["CONNECTING", "CONNECTED", "QR_READY"].includes(session.connectionState)) {
+    // Prevent duplicate concurrent connects only while a socket actually owns that state
+    if (
+      session.sock &&
+      ["CONNECTING", "CONNECTED", "QR_READY"].includes(session.connectionState)
+    ) {
       return session.sock;
     }
 
@@ -565,9 +623,10 @@ export async function startConnection(accountId = null, options = {}) {
     let pairedForRecovery = hasRegisteredCredentials(sessionDir) || Boolean(session.wasPaired);
     const canWriteThisGen = () =>
       !isShuttingDown &&
+      !isVolumeFenced &&
       gen === session.connectionGen &&
       !["PAUSED", "LOGGED_OUT", "AUTH_ERROR", "DELETING", "DELETED"].includes(session.desiredState) &&
-      (!volumeLockHandle || volumeLockHandle.isOwned());
+      isVolumeWritePermitted();
 
     try {
       const { state, saveCreds } = await loadSafeAuthState(sessionDir, {
@@ -614,7 +673,12 @@ export async function startConnection(accountId = null, options = {}) {
         shouldIgnoreJid: isIgnoredRemoteJid,
       });
 
-      if (isShuttingDown || gen !== session.connectionGen || ["PAUSED", "LOGGED_OUT", "DELETING", "DELETED"].includes(session.desiredState)) {
+      if (
+        isShuttingDown ||
+        isVolumeFenced ||
+        gen !== session.connectionGen ||
+        ["PAUSED", "LOGGED_OUT", "DELETING", "DELETED"].includes(session.desiredState)
+      ) {
         closeSocketSafely(sock, targetId, session);
         return null;
       }
@@ -623,6 +687,7 @@ export async function startConnection(accountId = null, options = {}) {
 
       const isActiveSocket = () =>
         !isShuttingDown &&
+        !isVolumeFenced &&
         gen === session.connectionGen &&
         session.sock === sock &&
         !["PAUSED", "LOGGED_OUT", "AUTH_ERROR", "DELETING", "DELETED"].includes(session.desiredState);
@@ -634,124 +699,130 @@ export async function startConnection(accountId = null, options = {}) {
       });
 
       const onConnectionUpdate = async (update) => {
-        if (!isActiveSocket()) return;
-        const { connection, lastDisconnect, qr } = update;
+        try {
+          if (!isActiveSocket()) return;
+          const { connection, lastDisconnect, qr } = update;
 
-        if (qr) {
-          if (trigger !== "manual" && !isAccountPaired(sessionDir, state?.creds, session)) {
-            console.warn(`[Baileys][${targetId}] Suppressing unsolicited QR generation on background connect.`);
-            closeSocketSafely(sock, targetId, session);
-            return;
+          if (qr) {
+            if (trigger !== "manual" && !isAccountPaired(sessionDir, state?.creds, session)) {
+              console.warn(`[Baileys][${targetId}] Suppressing unsolicited QR generation on background connect.`);
+              closeSocketSafely(sock, targetId, session);
+              return;
+            }
+            try {
+              const qrUrl = await QRCode.toDataURL(qr, { width: 300, margin: 2 });
+              if (!isActiveSocket()) return;
+              session.currentQrDataUrl = qrUrl;
+              session.connectionState = "QR_READY";
+              console.log(`[Baileys][${targetId}] QR code ready for user pairing scan.`);
+            } catch (err) {
+              console.error(`[Baileys][${targetId}] Failed to render QR image:`, err?.message || err);
+            }
           }
-          try {
-            const qrUrl = await QRCode.toDataURL(qr, { width: 300, margin: 2 });
+
+          if (connection === "close") {
             if (!isActiveSocket()) return;
-            session.currentQrDataUrl = qrUrl;
-            session.connectionState = "QR_READY";
-            console.log(`[Baileys][${targetId}] QR code ready for user pairing scan.`);
-          } catch (err) {
-            console.error(`[Baileys][${targetId}] Failed to render QR image:`, err?.message || err);
+            clearSessionTimers(session);
+            session.currentQrDataUrl = null;
+            detachSocketListeners(session, sock);
+            session.sock = null;
+
+            if (isShuttingDown || isVolumeFenced) {
+              session.connectionState = "DISCONNECTED";
+              return;
+            }
+
+            const statusCode =
+              (lastDisconnect?.error instanceof Boom
+                ? lastDisconnect.error.output?.statusCode
+                : lastDisconnect?.error?.output?.statusCode) ?? 500;
+
+            const classification = classifyDisconnectStatus(statusCode);
+            const restartRequiredCode = optExport(() => DisconnectReason?.restartRequired, 515);
+            const currentlyPaired = isAccountPaired(sessionDir, state?.creds, session) || statusCode === restartRequiredCode;
+            session.lastDisconnectReason = `${classification.category}:${statusCode}`;
+
+            console.log(
+              `[Baileys][${targetId}] Connection closed. Status: ${statusCode}. Category: ${classification.category}. Paired: ${currentlyPaired}`,
+            );
+
+            if (!classification.recoverable) {
+              session.connectionState = classification.state;
+              session.desiredState = classification.state;
+              session.reconnectAttempts = 0;
+              updateAccount(targetId, { status: classification.state });
+              void emitGatewayWebhook({
+                event: "stateChanged",
+                accountId: targetId,
+                organizationId: getAccount(targetId)?.organizationId || null,
+                state: classification.state,
+                reason: classification.category,
+                statusCode,
+              });
+              console.log(`[Baileys][${targetId}] Automatic reconnect disabled (${classification.category}).`);
+              return;
+            }
+
+            if (!currentlyPaired) {
+              session.connectionState = "DISCONNECTED";
+              session.desiredState = "DISCONNECTED";
+              session.reconnectAttempts = 0;
+              updateAccount(targetId, { status: "DISCONNECTED" });
+              console.log(`[Baileys][${targetId}] Pairing timed out or closed on unpaired account; awaiting explicit Scan QR.`);
+              return;
+            }
+
+            scheduleSessionReconnect(targetId, session, gen, statusCode);
           }
-        }
 
-        if (connection === "close") {
-          clearSessionTimers(session);
-          session.currentQrDataUrl = null;
-          detachSocketListeners(session, sock);
-          session.sock = null;
+          if (connection === "open") {
+            if (!isActiveSocket()) return;
+            clearSessionTimers(session);
+            session.connectionState = "CONNECTED";
+            session.desiredState = "CONNECTED";
+            session.wasPaired = true;
+            session.currentQrDataUrl = null;
+            session.lastConnectedAt = new Date().toISOString();
+            session.lastError = null;
+            session.lastDisconnectReason = null;
+            session.consecutiveFailures = 0;
+            session.circuitOpenUntil = 0;
 
-          if (isShuttingDown) {
-            session.connectionState = "DISCONNECTED";
-            return;
-          }
+            // Only reset reconnect backoff counter after connection stays healthy for threshold
+            session.stableResetTimer = setTimeout(() => {
+              session.stableResetTimer = null;
+              if (isActiveSocket() && session.connectionState === "CONNECTED") {
+                session.reconnectAttempts = 0;
+              }
+            }, STABLE_CONNECTION_THRESHOLD_MS);
+            session.stableResetTimer.unref?.();
 
-          const statusCode =
-            (lastDisconnect?.error instanceof Boom
-              ? lastDisconnect.error.output?.statusCode
-              : lastDisconnect?.error?.output?.statusCode) ?? 500;
+            const rawUser = sock.user?.id || "";
+            const phoneDigits = rawUser.split(":")[0].replace(/\D/g, "");
+            session.phoneNumber = phoneDigits || null;
 
-          const classification = classifyDisconnectStatus(statusCode);
-          const restartRequiredCode = optExport(() => DisconnectReason?.restartRequired, 515);
-          const currentlyPaired = isAccountPaired(sessionDir, state?.creds, session) || statusCode === restartRequiredCode;
-          session.lastDisconnectReason = `${classification.category}:${statusCode}`;
+            updateAccount(targetId, {
+              status: "CONNECTED",
+              phoneNumber: session.phoneNumber,
+            });
 
-          console.log(
-            `[Baileys][${targetId}] Connection closed. Status: ${statusCode}. Category: ${classification.category}. Paired: ${currentlyPaired}`,
-          );
+            console.log(
+              `[Baileys][${targetId}] Connected successfully! Phone: ${maskPhoneNumber(session.phoneNumber)}`,
+            );
 
-          if (!classification.recoverable) {
-            session.connectionState = classification.state;
-            session.desiredState = classification.state;
-            session.reconnectAttempts = 0;
-            updateAccount(targetId, { status: classification.state });
+            refreshGroups(targetId).catch((error) => {
+              console.error(`[Groups][${targetId}] Automatic discovery failed:`, error?.message || error);
+            });
+
             void emitGatewayWebhook({
               event: "stateChanged",
               accountId: targetId,
               organizationId: getAccount(targetId)?.organizationId || null,
-              state: classification.state,
-              reason: classification.category,
-              statusCode,
+              state: "CONNECTED",
             });
-            console.log(`[Baileys][${targetId}] Automatic reconnect disabled (${classification.category}).`);
-            return;
           }
-
-          if (!currentlyPaired) {
-            session.connectionState = "DISCONNECTED";
-            session.desiredState = "DISCONNECTED";
-            session.reconnectAttempts = 0;
-            updateAccount(targetId, { status: "DISCONNECTED" });
-            console.log(`[Baileys][${targetId}] Pairing timed out or closed on unpaired account; awaiting explicit Scan QR.`);
-            return;
-          }
-
-          scheduleSessionReconnect(targetId, session, gen, statusCode);
-        }
-
-        if (connection === "open") {
-          clearSessionTimers(session);
-          session.connectionState = "CONNECTED";
-          session.desiredState = "CONNECTED";
-          session.wasPaired = true;
-          session.currentQrDataUrl = null;
-          session.lastConnectedAt = new Date().toISOString();
-          session.lastError = null;
-          session.lastDisconnectReason = null;
-          session.consecutiveFailures = 0;
-          session.circuitOpenUntil = 0;
-
-          // Only reset reconnect backoff counter after connection stays healthy for threshold
-          session.stableResetTimer = setTimeout(() => {
-            session.stableResetTimer = null;
-            if (isActiveSocket() && session.connectionState === "CONNECTED") {
-              session.reconnectAttempts = 0;
-            }
-          }, STABLE_CONNECTION_THRESHOLD_MS);
-          session.stableResetTimer.unref?.();
-
-          const rawUser = sock.user?.id || "";
-          const phoneDigits = rawUser.split(":")[0].replace(/\D/g, "");
-          session.phoneNumber = phoneDigits || null;
-
-          updateAccount(targetId, {
-            status: "CONNECTED",
-            phoneNumber: session.phoneNumber,
-          });
-
-          console.log(
-            `[Baileys][${targetId}] Connected successfully! Phone: ${maskPhoneNumber(session.phoneNumber)}`,
-          );
-
-          refreshGroups(targetId).catch((error) => {
-            console.error(`[Groups][${targetId}] Automatic discovery failed:`, error?.message || error);
-          });
-
-          void emitGatewayWebhook({
-            event: "stateChanged",
-            accountId: targetId,
-            organizationId: getAccount(targetId)?.organizationId || null,
-            state: "CONNECTED",
-          });
+        } catch (updateErr) {
+          console.error(`[Baileys][${targetId}] Unhandled connection.update error:`, updateErr?.message || updateErr);
         }
       };
 
@@ -884,7 +955,7 @@ export async function startConnection(accountId = null, options = {}) {
 
       if (!["PAUSED", "LOGGED_OUT", "AUTH_ERROR", "DELETING", "DELETED"].includes(session.desiredState)) {
         session.lastError = error?.message || "Connection failed";
-        if (trigger === "reconnect" && pairedForRecovery) {
+        if (!isVolumeFenced && (trigger === "reconnect" || trigger === "startup") && pairedForRecovery) {
           scheduleSessionReconnect(targetId, session, gen, error?.output?.statusCode || 500);
           return null;
         }
@@ -894,6 +965,59 @@ export async function startConnection(accountId = null, options = {}) {
       throw error;
     }
   });
+}
+
+async function performLogoutLocked(targetId, session, { finalState = "LOGGED_OUT", updateRegistry = true } = {}) {
+  clearSessionTimers(session);
+  session.desiredState = finalState;
+  const activeSock = session.sock;
+  session.sock = null;
+  session.connectionState = finalState;
+  session.currentQrDataUrl = null;
+  session.reconnectAttempts = 0;
+  session.phoneNumber = null;
+  session.wasPaired = false;
+
+  if (activeSock) {
+    if (typeof session.cleanupListeners === "function") {
+      try {
+        session.cleanupListeners();
+      } catch {
+        // ignore
+      }
+      session.cleanupListeners = null;
+    }
+    try {
+      await Promise.race([
+        Promise.resolve(activeSock.logout?.()),
+        new Promise((resolve) => {
+          const timer = setTimeout(resolve, 4000);
+          timer.unref?.();
+        }),
+      ]);
+    } catch (err) {
+      console.warn(`[Baileys][${targetId}] Error during WhatsApp logout:`, err?.message || err);
+    } finally {
+      closeSocketSafely(activeSock, targetId, session);
+    }
+  }
+
+  const sessionDir = path.join(sessionsRoot, targetId);
+  await flushPendingAuthWrites(sessionDir);
+  session.msgRetryCounterCache?.flushAll();
+  clearAuthFolderLocks(sessionDir);
+
+  if (isVolumeWritePermitted()) {
+    try {
+      fs.rmSync(sessionDir, { recursive: true, force: true });
+      console.log(`[Baileys][${targetId}] Auth credentials cleared from disk.`);
+    } catch (err) {
+      console.warn(`[Baileys][${targetId}] Could not clear directory:`, err?.message || err);
+    }
+    if (updateRegistry) {
+      updateAccount(targetId, { status: finalState, phoneNumber: null });
+    }
+  }
 }
 
 /**
@@ -940,52 +1064,14 @@ export async function logoutSession(accountId) {
   clearSessionTimers(session);
 
   return withAccountLock(targetId, async () => {
-    clearSessionTimers(session);
-    session.desiredState = "LOGGED_OUT";
-    const activeSock = session.sock;
-    session.sock = null;
-    session.connectionState = "LOGGED_OUT";
-    session.currentQrDataUrl = null;
-    session.reconnectAttempts = 0;
-    session.phoneNumber = null;
-    session.wasPaired = false;
-
-    if (activeSock) {
-      if (typeof session.cleanupListeners === "function") {
-        try {
-          session.cleanupListeners();
-        } catch {
-          // ignore
-        }
-        session.cleanupListeners = null;
-      }
-      try {
-        await activeSock.logout();
-      } catch (err) {
-        console.warn(`[Baileys][${targetId}] Error during WhatsApp logout:`, err?.message || err);
-        closeSocketSafely(activeSock, targetId, session);
-      }
-    }
-
-    const sessionDir = path.join(sessionsRoot, targetId);
-    await flushPendingAuthWrites(sessionDir);
-    session.msgRetryCounterCache?.flushAll();
-    clearAuthFolderLocks(sessionDir);
-
-    try {
-      fs.rmSync(sessionDir, { recursive: true, force: true });
-      console.log(`[Baileys][${targetId}] Auth credentials cleared from disk.`);
-    } catch (err) {
-      console.warn(`[Baileys][${targetId}] Could not clear directory:`, err?.message || err);
-    }
-
-    updateAccount(targetId, { status: "LOGGED_OUT", phoneNumber: null });
+    await performLogoutLocked(targetId, session, { finalState: "LOGGED_OUT", updateRegistry: true });
     return { success: true, message: `Account '${targetId}' logged out successfully.` };
   });
 }
 
 /**
  * Lifecycle 3: Permanently Delete Account
+ * Executes under one unbroken per-account lock hold so connect races cannot intervene between logout and delete.
  */
 export async function deleteAccountSession(accountId) {
   const targetId = accountId;
@@ -993,10 +1079,11 @@ export async function deleteAccountSession(accountId) {
 
   const session = getOrCreateSessionState(targetId);
   session.desiredState = "DELETING";
-
-  await logoutSession(targetId);
+  session.connectionGen += 1;
+  clearSessionTimers(session);
 
   return withAccountLock(targetId, async () => {
+    await performLogoutLocked(targetId, session, { finalState: "DELETING", updateRegistry: false });
     session.desiredState = "DELETED";
     activeSessions.delete(targetId);
     removeStoredGroupsForAccount(targetId);
@@ -1027,18 +1114,61 @@ export async function createNewAccount(label, owner) {
   return account;
 }
 
+function haltAllSessionsForFence(reason) {
+  isVolumeFenced = true;
+  console.error(`[Gateway] CRITICAL: Volume lock lost (${reason}). Fencing storage writes and halting sockets.`);
+  for (const [accountId, session] of activeSessions.entries()) {
+    session.connectionGen += 1;
+    clearSessionTimers(session);
+    const activeSock = session.sock;
+    session.sock = null;
+    session.connectionState = "DISCONNECTED";
+    if (activeSock) {
+      closeSocketSafely(activeSock, accountId, session);
+    }
+  }
+  if (typeof volumeLossHandler === "function") {
+    try {
+      volumeLossHandler(reason);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export async function ensureGatewayVolumeLock() {
+  if (!isVolumeLockRequired()) return null;
+  if (volumeLockHandle && volumeLockHandle.isOwned()) return volumeLockHandle;
+  if (volumeLockHandle) {
+    try {
+      await volumeLockHandle.release();
+    } catch {}
+    volumeLockHandle = null;
+  }
+
+  const parsedLease = Number.parseInt(process.env.WHATSAPP_GATEWAY_LOCK_LEASE_MS || "", 10);
+  const parsedWait = Number.parseInt(process.env.WHATSAPP_GATEWAY_LOCK_WAIT_MS || "", 10);
+  const leaseTtlMs = Number.isFinite(parsedLease) && parsedLease >= 500 ? parsedLease : 20000;
+  const waitMs = Number.isFinite(parsedWait) && parsedWait >= 50 ? parsedWait : 25000;
+
+  volumeLockHandle = await acquireGatewayVolumeLock(sessionsRoot, {
+    leaseTtlMs,
+    waitMs,
+    isShuttingDown: () => isShuttingDown,
+    onLeaseLost: (reason) => haltAllSessionsForFence(reason),
+  });
+  isVolumeFenced = false;
+  // Persist default registry + backup snapshot only after holding exclusive volume ownership
+  initAccountRegistry(sessionsRoot, { createBackup: true });
+  return volumeLockHandle;
+}
+
 /**
  * Auto-start ONLY registered & previously paired (non-PAUSED, non-LOGGED_OUT, non-AUTH_ERROR) accounts.
  * Acquires exclusive sessions volume lease in production to prevent split-brain Signal corruption.
  */
 export async function startAllAccounts() {
-  if (
-    !volumeLockHandle &&
-    (process.env.VITEST !== "true" || process.env.WHATSAPP_GATEWAY_FORCE_VOLUME_LOCK === "true") &&
-    process.env.WHATSAPP_GATEWAY_VOLUME_LOCK !== "false"
-  ) {
-    volumeLockHandle = await acquireGatewayVolumeLock(sessionsRoot);
-  }
+  await ensureGatewayVolumeLock();
 
   const accounts = getAllAccounts();
   console.log(`[Baileys] Inspecting ${accounts.length} registered WhatsApp account(s) on startup...`);
@@ -1066,7 +1196,8 @@ export async function startAllAccounts() {
 
 /**
  * Gracefully close all active WebSockets without logging out accounts,
- * clear timers, flush pending auth + group-store + idempotency writes, and release volume lock.
+ * drain in-flight account operations, flush pending auth + group-store + idempotency writes,
+ * and release the exclusive volume lock last.
  */
 export async function shutdownAllSessions() {
   isShuttingDown = true;
@@ -1081,8 +1212,20 @@ export async function shutdownAllSessions() {
     }
   }
 
+  // Drain any in-flight startConnection / logout / delete lock holders before flushing disk state
+  const mutexDrains = [...accountLocks.values()].map((mutex) =>
+    Promise.race([
+      mutex.runExclusive(() => {}),
+      new Promise((resolve) => {
+        const t = setTimeout(resolve, 4000);
+        t.unref?.();
+      }),
+    ]),
+  );
+  await Promise.allSettled(mutexDrains);
+
+  await idempotencyStore.flush({ waitInFlightMs: 4000 });
   await flushPendingAuthWrites();
-  await idempotencyStore.flush();
   flushStoredGroups();
 
   if (volumeLockHandle) {
@@ -1097,6 +1240,9 @@ export async function shutdownAllSessions() {
 
 export function setShuttingDownForTests(value) {
   isShuttingDown = Boolean(value);
+  if (!isShuttingDown) {
+    isVolumeFenced = false;
+  }
 }
 
 // ── Sending Messages ────────────────────────────────────────────────
@@ -1195,12 +1341,22 @@ export async function refreshGroups(accountId = null) {
   const session = activeSessions.get(targetId);
 
   if (groupRefreshPromises.has(targetId)) return groupRefreshPromises.get(targetId);
-  if (!session?.sock || session.connectionState !== "CONNECTED") {
+  const sock = session?.sock;
+  const expectedGen = session?.connectionGen;
+  if (!sock || session.connectionState !== "CONNECTED") {
     throw new Error(`WhatsApp account '${targetId}' is not connected; groups cannot be refreshed`);
   }
 
   const promise = (async () => {
-    const participating = await session.sock.groupFetchAllParticipating();
+    const participating = await sock.groupFetchAllParticipating();
+    if (
+      isShuttingDown ||
+      !isVolumeWritePermitted() ||
+      session.sock !== sock ||
+      session.connectionGen !== expectedGen
+    ) {
+      return listGroups({ accountId: targetId });
+    }
     const groups = Object.values(participating || {}).map((group) => ({
       groupId: group.id,
       groupName: group.subject || "Unnamed WhatsApp Group",
@@ -1242,8 +1398,13 @@ export function getSentIdempotencyStatus(idempotencyKey, accountId = null) {
 }
 
 export function getGatewayVolumeLockStatus() {
+  const owned = isVolumeLockRequired() ? Boolean(volumeLockHandle?.isOwned()) : Boolean(volumeLockHandle);
   return {
+    required: isVolumeLockRequired(),
     active: Boolean(volumeLockHandle),
+    owned,
+    fenced: isVolumeFenced,
+    fencingEpoch: volumeLockHandle?.fencingEpoch ?? null,
     lockFile: volumeLockHandle?.lockFile || null,
   };
 }
@@ -1257,9 +1418,14 @@ export async function sendText(to, content, accountId = null, idempotencyKey = n
   if (!targetId) {
     throw new Error("Explicit accountId is required for outbound WhatsApp text messages");
   }
+  if (!isVolumeWritePermitted()) {
+    throw new Error("Gateway volume lock is not active or ownership was fenced");
+  }
   const session = activeSessions.get(targetId);
+  const sock = session?.sock;
+  const expectedGen = session?.connectionGen;
 
-  if (!session?.sock || session.connectionState !== "CONNECTED") {
+  if (!sock || session.connectionState !== "CONNECTED") {
     throw new Error(`WhatsApp account '${targetId}' is not connected`);
   }
 
@@ -1275,9 +1441,18 @@ export async function sendText(to, content, accountId = null, idempotencyKey = n
   return idempotencyStore.run(
     idempotencyKey,
     async () => {
+      if (
+        isShuttingDown ||
+        !isVolumeWritePermitted() ||
+        session.sock !== sock ||
+        session.connectionGen !== expectedGen ||
+        session.connectionState !== "CONNECTED"
+      ) {
+        throw new Error(`WhatsApp account '${targetId}' socket closed before send`);
+      }
       let result;
       try {
-        result = await session.sock.sendMessage(jid, { text: content });
+        result = await sock.sendMessage(jid, { text: content });
       } catch (error) {
         throw formatSendError(error, jid);
       }
@@ -1302,9 +1477,14 @@ export async function sendMedia(to, mediaBase64, filename, caption, type, accoun
   if (!targetId) {
     throw new Error("Explicit accountId is required for outbound WhatsApp media messages");
   }
+  if (!isVolumeWritePermitted()) {
+    throw new Error("Gateway volume lock is not active or ownership was fenced");
+  }
   const session = activeSessions.get(targetId);
+  const sock = session?.sock;
+  const expectedGen = session?.connectionGen;
 
-  if (!session?.sock || session.connectionState !== "CONNECTED") {
+  if (!sock || session.connectionState !== "CONNECTED") {
     throw new Error(`WhatsApp account '${targetId}' is not connected`);
   }
 
@@ -1397,9 +1577,18 @@ export async function sendMedia(to, mediaBase64, filename, caption, type, accoun
   return idempotencyStore.run(
     idempotencyKey,
     async () => {
+      if (
+        isShuttingDown ||
+        !isVolumeWritePermitted() ||
+        session.sock !== sock ||
+        session.connectionGen !== expectedGen ||
+        session.connectionState !== "CONNECTED"
+      ) {
+        throw new Error(`WhatsApp account '${targetId}' socket closed before media send`);
+      }
       let result;
       try {
-        result = await session.sock.sendMessage(jid, messagePayload);
+        result = await sock.sendMessage(jid, messagePayload);
       } catch (error) {
         throw formatSendError(error, jid);
       }
@@ -1471,6 +1660,9 @@ export function getGatewayMetrics() {
     commitSha:
       process.env.RAILWAY_GIT_COMMIT_SHA || process.env.GIT_COMMIT_SHA || "unknown",
     volumeLockActive: Boolean(volumeLockHandle),
+    volumeLockOwned: isVolumeLockRequired() ? Boolean(volumeLockHandle?.isOwned()) : Boolean(volumeLockHandle),
+    volumeFenced: isVolumeFenced,
+    fencingEpoch: volumeLockHandle?.fencingEpoch ?? null,
     accountsTotal: accounts.length,
     accountsConnected: connectedCount,
     activeSenderId: getActiveAccountId(),

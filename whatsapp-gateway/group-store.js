@@ -17,6 +17,15 @@ let loadedStorePath = null;
 let cachedGroups = null;
 let activityWriteTimer = null;
 let activityDirty = false;
+let groupStoreWriteGuard = null;
+
+export function setGroupStoreWriteGuard(guardFn) {
+  groupStoreWriteGuard = typeof guardFn === "function" ? guardFn : null;
+}
+
+function canWriteGroupStore() {
+  return typeof groupStoreWriteGuard !== "function" || Boolean(groupStoreWriteGuard());
+}
 
 function readStore() {
   const storePath = getStorePath();
@@ -41,6 +50,11 @@ function readStore() {
 }
 
 function writeStore(groups) {
+  if (!canWriteGroupStore()) {
+    throw Object.assign(new Error("Group store write blocked: gateway volume ownership lock not held"), {
+      code: "VOLUME_WRITE_FENCED",
+    });
+  }
   const storePath = getStorePath();
   loadedStorePath = storePath;
   atomicWriteJsonSync(storePath, { groups }, 2);

@@ -252,6 +252,34 @@ describe("WhatsApp Webhook Security (Fail-Closed Secret Enforcement)", () => {
       }),
     );
 
+    // Pure HMAC signature WITHOUT plaintext x-webhook-secret header is accepted
+    const hmacOnlyBody = {
+      event: "ack",
+      id: "msg-hmac-only",
+      ack: "READ",
+      accountId: "acc-org-1",
+      organizationId: "org-test-1",
+    };
+    const hmacOnlySig = createHmac("sha256", SECRET)
+      .update(`${ts}.${JSON.stringify(hmacOnlyBody)}`)
+      .digest("hex");
+    m.whatsAppAccount.findUnique.mockResolvedValueOnce({ organizationId: "org-test-1" });
+    m.whatsAppMessageQueue.findFirst.mockResolvedValueOnce({
+      id: "queue-item-hmac",
+      status: "DELIVERED",
+    });
+    const resHmacOnly = await POST(
+      createMockRequest("http://localhost/api/operations/whatsapp/webhook", hmacOnlyBody, {
+        "x-webhook-timestamp": ts,
+        "x-webhook-signature": `sha256=${hmacOnlySig}`,
+      }),
+    );
+    expect(resHmacOnly.status).toBe(200);
+    expect(m.whatsAppMessageQueue.update).toHaveBeenCalledWith({
+      where: { id: "queue-item-hmac" },
+      data: { status: "READ" },
+    });
+
     // Ack DELIVERED (3) upgrades SENT -> DELIVERED; READ cannot be downgraded back to DELIVERED
     m.whatsAppMessageQueue.findFirst.mockResolvedValueOnce({
       id: "queue-item-1",
