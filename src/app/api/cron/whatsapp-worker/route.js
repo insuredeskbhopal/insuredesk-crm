@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { timingSafeEqual } from "node:crypto";
 import {
   triggerDailyBirthdays,
   triggerInternalOperationsDigest,
@@ -17,15 +18,23 @@ export async function POST(request) {
   return handleWorker(request);
 }
 
+function constantTimeMatch(provided, expected) {
+  const a = Buffer.from(String(provided || ""), "utf8");
+  const b = Buffer.from(String(expected || ""), "utf8");
+  return a.length > 0 && a.length === b.length && timingSafeEqual(a, b);
+}
+
 function isAuthorized(request) {
-  const secret = process.env.CRON_SECRET;
+  const secret = String(process.env.CRON_SECRET || "").trim();
   if (!secret && process.env.NODE_ENV !== "production") return true;
   if (!secret) return false;
 
-  const authHeader = request.headers.get("authorization") || "";
-  const secretParam = new URL(request.url).searchParams.get("secret") || "";
+  const authHeader = String(request.headers.get("authorization") || "");
+  const bearerToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+  const cronHeader = String(request.headers.get("x-cron-secret") || "").trim();
 
-  return authHeader === `Bearer ${secret}` || secretParam === secret;
+  // WA-031: Header-only authentication so secrets never leak via URL query strings or referrer/access logs
+  return constantTimeMatch(bearerToken, secret) || constantTimeMatch(cronHeader, secret);
 }
 
 async function handleWorker(request) {

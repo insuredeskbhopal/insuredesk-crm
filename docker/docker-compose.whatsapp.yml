@@ -1,30 +1,31 @@
 version: '3.8'
 
 services:
-  openwa-gateway:
+  whatsapp-gateway:
     build:
-      context: .
-      dockerfile: Dockerfile.openwa
-    image: openwa-whatsapp-gateway-custom:latest
-    container_name: openwa-whatsapp-gateway
-    restart: always
+      context: ../whatsapp-gateway
+      dockerfile: Dockerfile
+    image: insuredesk-whatsapp-gateway:latest
+    container_name: insuredesk-whatsapp-gateway
+    restart: unless-stopped
     ports:
-      - "127.0.0.1:8085:8085"
+      - "127.0.0.1:8090:8090"
     environment:
-      # Port the REST API will listen on inside the container
-      - PORT=8085
-      
-      # API Key authentication between CRM and OpenWA REST endpoints
-      # MUST match OPENWA_API_KEY in the CRM's .env file
-      - API_KEY=${OPENWA_API_KEY}
-      
-      # Chromium args for stable headless running inside Docker containers
-      - CHROMIUM_ARGS=--no-sandbox --disable-setuid-sandbox --disable-dev-shm-usage
-    command: ["--session-id", "insuredesk_session", "--screenshot-on-initialization-browser-error", "--custom-user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"]
+      - PORT=8090
+      - WHATSAPP_GATEWAY_HOST=0.0.0.0
+      - WHATSAPP_GATEWAY_SESSIONS_DIR=/data
+      - WHATSAPP_GATEWAY_API_KEY=${WHATSAPP_GATEWAY_API_KEY}
+      - WHATSAPP_WEBHOOK_URL=${WHATSAPP_WEBHOOK_URL:-}
+      - WHATSAPP_WEBHOOK_SECRET=${WHATSAPP_WEBHOOK_SECRET:-}
     volumes:
-      # Persists WhatsApp session sessions/auth tokens so scanning is only done once
-      - openwa_session_data:/sessions
+      # Persists multi-account Signal keys, registry metadata, and group directory
+      - whatsapp_gateway_data:/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8090/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
 
 volumes:
-  openwa_session_data:
+  whatsapp_gateway_data:
     driver: local

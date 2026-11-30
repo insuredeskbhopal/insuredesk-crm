@@ -669,6 +669,7 @@ export default function WhatsAppSetupPage() {
 
   const handleSendTest = async (e) => {
     e.preventDefault();
+    if (isSendingTest) return;
     const recipient = testRecipientType === "group" ? testGroupId : testPhone;
     if (!recipient) {
       showToast(
@@ -681,13 +682,22 @@ export default function WhatsAppSetupPage() {
     }
     setIsSendingTest(true);
     setTestResult(null);
+    const webCrypto = typeof window !== "undefined" ? window.crypto : null;
+    const idempotencyKey =
+      webCrypto && typeof webCrypto.randomUUID === "function"
+        ? `test-${webCrypto.randomUUID()}`
+        : `test-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
     try {
       const res = await fetch("/api/operations/whatsapp/test-message", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "x-idempotency-key": idempotencyKey,
+        },
         body: JSON.stringify({
           recipient,
           message: testMessage,
+          idempotencyKey,
         }),
       });
 
@@ -1556,6 +1566,9 @@ export default function WhatsAppSetupPage() {
                 <option value="PENDING">PENDING</option>
                 <option value="SENDING">SENDING</option>
                 <option value="SENT">SENT</option>
+                <option value="DELIVERED">DELIVERED</option>
+                <option value="READ">READ</option>
+                <option value="UNCERTAIN">UNCERTAIN</option>
                 <option value="RETRYING">RETRYING</option>
                 <option value="FAILED">FAILED</option>
               </select>
@@ -1639,13 +1652,13 @@ export default function WhatsAppSetupPage() {
                         <td className="py-3 px-4 text-sm">
                           <span
                             className={`inline-block px-2 py-0.5 rounded-md font-semibold uppercase text-sm border ${
-                              msg.status === "SENT"
+                              ["SENT", "DELIVERED", "READ"].includes(msg.status)
                                 ? "bg-emerald-50 border-emerald-200 text-emerald-700"
                                 : msg.status === "SENDING"
                                   ? "bg-blue-50 border-blue-200 text-blue-700"
                                   : msg.status === "PENDING"
                                     ? "bg-slate-100 border-slate-200 text-slate-600"
-                                    : msg.status === "RETRYING"
+                                    : ["RETRYING", "UNCERTAIN"].includes(msg.status)
                                       ? "bg-amber-50 border-amber-200 text-amber-700"
                                       : "bg-rose-50 border-rose-200 text-rose-700"
                             }`}

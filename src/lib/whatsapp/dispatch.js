@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { prisma } from "@/lib/db/prisma";
 import {
+  formatWhatsAppRecipient,
   getWhatsAppMessageStatus,
   isUncertainGatewayError,
   sendWhatsAppFile,
@@ -20,15 +21,15 @@ function optExport(getter) {
 }
 
 function buildManualUniqueKey(context, type, recipient, args) {
-  if (context.idempotencyKey) {
-    return `manual:${context.organizationId || "global"}:${context.accountId}:${context.idempotencyKey}`;
-  }
   const bodyText = String(type === "TEXT" ? args[0] || "" : args[2] || "");
   const fileName = type === "TEXT" ? "" : String(args[1] || "");
   const digest = createHash("sha256")
     .update(`${type}|${recipient}|${bodyText}|${fileName}`)
     .digest("hex")
     .slice(0, 16);
+  if (context.idempotencyKey) {
+    return `manual:${context.organizationId || "global"}:${context.accountId}:${context.idempotencyKey}:${digest}`;
+  }
   const bucket = Math.floor(Date.now() / MANUAL_DEDUP_WINDOW_MS);
   return `manual:${context.organizationId || "global"}:${context.accountId}:${digest}:${bucket}`;
 }
@@ -36,8 +37,11 @@ function buildManualUniqueKey(context, type, recipient, args) {
 // The caller resolves the authenticated sender once for the entire operation.
 export async function dispatchWhatsApp(context, type, recipient, ...args) {
   if (!context.accountId) throw new Error("A validated WhatsApp sender is required");
+  const formatFn = optExport(() => formatWhatsAppRecipient);
+  const normalizedRecipient = typeof formatFn === "function" ? formatFn(recipient) : recipient;
+  if (!normalizedRecipient) throw new Error("A valid WhatsApp recipient is required");
 
-  const uniqueKey = buildManualUniqueKey(context, type, recipient, args);
+  const uniqueKey = buildManualUniqueKey(context, type, normalizedRecipient, args);
   let message;
   try {
     message = await prisma.whatsAppMessageQueue.create({
@@ -45,7 +49,7 @@ export async function dispatchWhatsApp(context, type, recipient, ...args) {
         organizationId: context.organizationId,
         initiatedByUserId: context.userId || null,
         accountId: context.accountId,
-        recipientPhone: recipient,
+        recipientPhone: normalizedRecipient,
         recipientName: context.recipientName || "Customer",
         messageType: type,
         messageBody: String(type === "TEXT" ? args[0] || "" : args[2] || ""),
@@ -83,7 +87,7 @@ export async function dispatchWhatsApp(context, type, recipient, ...args) {
 
   try {
     const send = type === "TEXT" ? sendWhatsAppText : type === "IMAGE" ? sendWhatsAppImage : sendWhatsAppFile;
-    const result = await runWithIdempotency(() => send(recipient, ...args, context.accountId));
+    const result = await runWithIdempotency(() => send(normalizedRecipient, ...args, context.accountId));
     await prisma.whatsAppMessageQueue.update({
       where: { id: message.id },
       data: { status: "SENT", sentAt: new Date(), openwaMessageId: result.id ? String(result.id) : null, errorMessage: null },
@@ -95,7 +99,7 @@ export async function dispatchWhatsApp(context, type, recipient, ...args) {
     if (isUncertain) {
       const statusFn = optExport(() => getWhatsAppMessageStatus);
       const check = typeof statusFn === "function"
-        ? await statusFn(message.id).catch(() => null)
+        ? await statusFn(message.id, context.accountId).catch(() => null)
         : null;
       if (check?.found && check.entry?.status === "SENT") {
         await prisma.whatsAppMessageQueue.update({

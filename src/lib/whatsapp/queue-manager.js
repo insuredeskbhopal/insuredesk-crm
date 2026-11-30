@@ -115,7 +115,7 @@ export async function recoverStaleSendingMessages({ staleThresholdMs } = {}) {
   for (const row of staleRows) {
     const statusFn = optExport(() => getWhatsAppMessageStatus);
     const check = typeof statusFn === "function"
-      ? await statusFn(row.id).catch(() => null)
+      ? await statusFn(row.id, row.accountId || null).catch(() => null)
       : null;
 
     if (check?.found && check.entry?.status === "SENT") {
@@ -145,6 +145,15 @@ export async function recoverStaleSendingMessages({ staleThresholdMs } = {}) {
   return { recoveredSent, markedUncertain };
 }
 
+function isPermanentQueueError(error) {
+  const msg = String(error?.message || "");
+  const status = error?.status;
+  if ([400, 401, 403, 404, 409, 422].includes(status)) return true;
+  return /invalid whatsapp|recipient phone|no authorized sender|no longer authorized|no longer available|not authorized to use this whatsapp|is not active|staff member is no longer|image message missing media|empty|exceeds maximum/i.test(
+    msg,
+  );
+}
+
 // Process a batch of pending/retrying messages
 export async function processQueueBatch(limit = 5) {
   await recoverStaleSendingMessages().catch((err) => {
@@ -152,27 +161,53 @@ export async function processQueueBatch(limit = 5) {
   });
 
   const hourlyLimit = parseInt(process.env.OPENWA_BATCH_LIMIT_PER_HOUR || "60", 10);
+  const perAccountHourlyLimit = parseInt(
+    process.env.WHATSAPP_ACCOUNT_HOURLY_LIMIT || String(hourlyLimit),
+    10,
+  );
   const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000);
 
   const sentInLastHour = await prisma.whatsAppMessageQueue.count({
     where: {
-      status: "SENT",
+      status: { in: ["SENT", "DELIVERED", "READ"] },
       sentAt: { gte: oneHourAgo },
     },
   });
 
-  if (sentInLastHour >= hourlyLimit) {
+  const remainingGlobalCapacity = Math.max(0, hourlyLimit - sentInLastHour);
+  if (remainingGlobalCapacity <= 0) {
     console.warn(`Hourly batch limit of ${hourlyLimit} messages reached (sent in last hour: ${sentInLastHour}). Aborting queue processing.`);
     return { success: false, reason: "HOURLY_LIMIT_REACHED" };
   }
 
+  const sentByAccountMap = new Map();
+  if (typeof prisma.whatsAppMessageQueue.groupBy === "function") {
+    const accountCounts = await prisma.whatsAppMessageQueue
+      .groupBy({
+        by: ["accountId"],
+        where: {
+          status: { in: ["SENT", "DELIVERED", "READ"] },
+          sentAt: { gte: oneHourAgo },
+          accountId: { not: null },
+        },
+        _count: { _all: true },
+      })
+      .catch(() => []);
+    for (const row of accountCounts || []) {
+      if (row?.accountId) {
+        sentByAccountMap.set(row.accountId, Number(row._count?._all || 0));
+      }
+    }
+  }
+
+  const effectiveTake = Math.max(1, Math.min(Number(limit) || 5, remainingGlobalCapacity));
   const messages = await prisma.whatsAppMessageQueue.findMany({
     where: {
       status: { in: ["PENDING", "RETRYING"] },
       scheduledAt: { lte: new Date() },
     },
     orderBy: { scheduledAt: "asc" },
-    take: limit,
+    take: effectiveTake,
   });
 
   if (messages.length === 0) {
@@ -180,13 +215,25 @@ export async function processQueueBatch(limit = 5) {
   }
 
   let processedCount = 0;
-  let consecutiveFailures = 0;
+  let totalFailures = 0;
+  const failuresByAccount = new Map();
   const maxConsecutiveFailures = 3;
 
   for (const message of messages) {
-    if (consecutiveFailures >= maxConsecutiveFailures) {
-      console.error(`Stopping queue execution after ${consecutiveFailures} consecutive sending failures to prevent spam bans.`);
+    if (processedCount >= remainingGlobalCapacity) {
+      console.warn(`Hourly capacity reached mid-batch (${hourlyLimit}); stopping queue execution.`);
       break;
+    }
+
+    const acctKey = message.accountId || "__missing__";
+    if ((failuresByAccount.get(acctKey) || 0) >= maxConsecutiveFailures) {
+      continue;
+    }
+    if (
+      message.accountId &&
+      (sentByAccountMap.get(acctKey) || 0) >= perAccountHourlyLimit
+    ) {
+      continue;
     }
 
     const claimed = await prisma.whatsAppMessageQueue.updateMany({
@@ -232,17 +279,23 @@ export async function processQueueBatch(limit = 5) {
       let openwaResponse;
       if (message.messageType === "IMAGE") {
         let mediaPayload = message.mediaUrl;
-        if (!mediaPayload || message.fileName?.includes("birthday")) {
+        const isBirthdayItem =
+          String(message.uniqueKey || "").startsWith("birthday:") ||
+          String(message.fileName || "").toLowerCase().includes("birthday");
+        if (!mediaPayload && isBirthdayItem) {
           const { generateBirthdayCard } = await import("@/lib/birthday/card-renderer");
           const card = await generateBirthdayCard({ recipientName: message.recipientName });
           mediaPayload = card.base64;
+        }
+        if (!mediaPayload) {
+          throw new Error("Image message missing media payload");
         }
 
         openwaResponse = await runWithIdempotency(() =>
           sendWhatsAppImage(
             message.recipientPhone,
             mediaPayload,
-            "birthday_greeting.jpg",
+            message.fileName || (isBirthdayItem ? "birthday_greeting.jpg" : "image.jpg"),
             message.caption || message.messageBody,
             targetAccountId,
           ),
@@ -280,16 +333,17 @@ export async function processQueueBatch(limit = 5) {
       });
 
       processedCount++;
-      consecutiveFailures = 0;
+      failuresByAccount.set(acctKey, 0);
+      sentByAccountMap.set(acctKey, (sentByAccountMap.get(acctKey) || 0) + 1);
     } catch (err) {
-      console.error(`Failed to send WhatsApp message ${message.id} via account '${targetAccountId || "default"}':`, err);
+      console.error(`Failed to send WhatsApp message ${message.id} via account '${targetAccountId || "default"}':`, err?.message || err);
 
       const uncertainFn = optExport(() => isUncertainGatewayError);
       const isUncertain = typeof uncertainFn === "function" && uncertainFn(err);
       if (isUncertain) {
         const statusFn = optExport(() => getWhatsAppMessageStatus);
         const check = typeof statusFn === "function"
-          ? await statusFn(message.id).catch(() => null)
+          ? await statusFn(message.id, targetAccountId).catch(() => null)
           : null;
         if (check?.found && check.entry?.status === "SENT") {
           await prisma.whatsAppMessageQueue.update({
@@ -302,11 +356,13 @@ export async function processQueueBatch(limit = 5) {
             },
           });
           processedCount++;
-          consecutiveFailures = 0;
+          failuresByAccount.set(acctKey, 0);
+          sentByAccountMap.set(acctKey, (sentByAccountMap.get(acctKey) || 0) + 1);
           continue;
         }
 
-        consecutiveFailures++;
+        totalFailures++;
+        failuresByAccount.set(acctKey, (failuresByAccount.get(acctKey) || 0) + 1);
         await prisma.whatsAppMessageQueue.update({
           where: { id: message.id },
           data: {
@@ -315,9 +371,15 @@ export async function processQueueBatch(limit = 5) {
           },
         });
       } else {
-        consecutiveFailures++;
+        totalFailures++;
+        failuresByAccount.set(acctKey, (failuresByAccount.get(acctKey) || 0) + 1);
         const currentAttempts = (message.attempts || 0) + 1;
-        const nextStatus = currentAttempts >= 3 ? "FAILED" : "RETRYING";
+        const isPermanent = isPermanentQueueError(err);
+        const nextStatus = isPermanent || currentAttempts >= 3 ? "FAILED" : "RETRYING";
+        const backoffMs =
+          nextStatus === "RETRYING"
+            ? Math.min(30 * 60_000, Math.pow(2, Math.max(0, currentAttempts - 1)) * 60_000)
+            : null;
 
         // Strictly record failure on the stamped account. NEVER automatically re-route to another account!
         await prisma.whatsAppMessageQueue.update({
@@ -325,13 +387,14 @@ export async function processQueueBatch(limit = 5) {
           data: {
             status: nextStatus,
             errorMessage: err.message,
+            ...(backoffMs !== null ? { scheduledAt: new Date(Date.now() + backoffMs) } : {}),
           },
         });
       }
     }
 
     // Apply safe rate-limiting delay between sending messages (8-12 seconds in production)
-    if (processedCount < messages.length && consecutiveFailures < maxConsecutiveFailures && process.env.NODE_ENV !== "test") {
+    if (processedCount < messages.length && process.env.NODE_ENV !== "test") {
       const delayMs = Math.floor(Math.random() * 4000) + 8000;
       console.log(`Rate-limiting: sleeping for ${delayMs}ms before the next message...`);
       await new Promise((resolve) => setTimeout(resolve, delayMs));
@@ -341,6 +404,7 @@ export async function processQueueBatch(limit = 5) {
   return {
     success: true,
     processedCount,
-    failures: consecutiveFailures,
+    failures: totalFailures,
+    failuresByAccount: Object.fromEntries(failuresByAccount),
   };
 }

@@ -1,17 +1,61 @@
 import fs from "fs";
 import path from "path";
+import crypto from "crypto";
 import { atomicWriteJsonSync, preserveCorruptFileSync } from "./safe-store.js";
 
 const ACCOUNT_ID_REGEX = /^[a-zA-Z0-9_-]{3,50}$/;
 
 let registryFilePath = null;
+let registryRootDir = null;
 let memoryRegistry = null;
 
 function writeRegistry(filePath, data) {
   atomicWriteJsonSync(filePath, data, 2);
 }
 
+export function generateAccountId() {
+  return `account_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+}
+
+export function backupRegistryAndMetadata(sessionsRoot, { maxSnapshots = 3 } = {}) {
+  if (!sessionsRoot || !fs.existsSync(sessionsRoot)) return null;
+  const backupsDir = path.join(sessionsRoot, ".backups");
+  const snapshotDir = path.join(backupsDir, `snapshot_${Date.now()}`);
+  try {
+    fs.mkdirSync(snapshotDir, { recursive: true });
+    for (const fileName of ["accounts.json", "groups.json"]) {
+      const src = path.join(sessionsRoot, fileName);
+      if (fs.existsSync(src)) {
+        fs.copyFileSync(src, path.join(snapshotDir, fileName));
+      }
+    }
+    const accounts = memoryRegistry?.accounts ? Object.keys(memoryRegistry.accounts) : [];
+    for (const accountId of accounts) {
+      const credsSrc = path.join(sessionsRoot, accountId, "creds.json");
+      if (fs.existsSync(credsSrc)) {
+        const destDir = path.join(snapshotDir, accountId);
+        fs.mkdirSync(destDir, { recursive: true });
+        fs.copyFileSync(credsSrc, path.join(destDir, "creds.json"));
+      }
+    }
+    const entries = fs
+      .readdirSync(backupsDir, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && d.name.startsWith("snapshot_"))
+      .map((d) => d.name)
+      .sort()
+      .reverse();
+    for (const stale of entries.slice(Math.max(1, maxSnapshots))) {
+      fs.rmSync(path.join(backupsDir, stale), { recursive: true, force: true });
+    }
+    return snapshotDir;
+  } catch (err) {
+    console.warn("[Registry] Snapshot backup notice:", err?.message || err);
+    return null;
+  }
+}
+
 export function initAccountRegistry(sessionsRoot) {
+  registryRootDir = sessionsRoot;
   registryFilePath = path.join(sessionsRoot, "accounts.json");
 
   if (!fs.existsSync(sessionsRoot)) {
@@ -69,6 +113,7 @@ export function initAccountRegistry(sessionsRoot) {
     writeRegistry(registryFilePath, memoryRegistry);
   }
 
+  backupRegistryAndMetadata(registryRootDir);
   return memoryRegistry;
 }
 
@@ -134,10 +179,36 @@ export function updateAccount(accountId, updates = {}) {
   const updated = {
     ...current,
     ...updates,
-    id: current.id, // Immutable ID and ownership
+    id: current.id, // Immutable ID and ownership unless explicitly reassigned via updateAccountOwnership
     ownerUserId: current.ownerUserId,
     organizationId: current.organizationId,
     ownerName: current.ownerName,
+    lastSeenAt: new Date().toISOString(),
+  };
+  memoryRegistry.accounts[accountId] = updated;
+  writeRegistry(registryFilePath, memoryRegistry);
+  return updated;
+}
+
+export function updateAccountOwnership(accountId, ownership = {}) {
+  if (!memoryRegistry?.accounts?.[accountId]) {
+    throw new Error(`Account '${accountId}' not found`);
+  }
+  const current = memoryRegistry.accounts[accountId];
+  const updated = {
+    ...current,
+    ...(Object.hasOwn(ownership, "ownerUserId")
+      ? { ownerUserId: ownership.ownerUserId ? String(ownership.ownerUserId) : null }
+      : {}),
+    ...(Object.hasOwn(ownership, "organizationId")
+      ? { organizationId: ownership.organizationId ? String(ownership.organizationId) : null }
+      : {}),
+    ...(Object.hasOwn(ownership, "ownerName")
+      ? { ownerName: ownership.ownerName ? String(ownership.ownerName) : null }
+      : {}),
+    ...(Object.hasOwn(ownership, "label") && ownership.label
+      ? { label: String(ownership.label).trim() }
+      : {}),
     lastSeenAt: new Date().toISOString(),
   };
   memoryRegistry.accounts[accountId] = updated;

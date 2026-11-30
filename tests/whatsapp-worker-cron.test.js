@@ -62,9 +62,18 @@ describe("WhatsApp Worker Cron Access Security", () => {
     const resHeaders = await whatsappWorkerGET(reqHeaders);
     expect(resHeaders.status).toBe(200);
 
-    // 2. Check with query parameter secret
+    // 2. Check with x-cron-secret header
+    const reqCronHeader = new Request("http://localhost/api/cron/whatsapp-worker", {
+      headers: {
+        "x-cron-secret": "production-secret-token",
+      },
+    });
+    const resCronHeader = await whatsappWorkerGET(reqCronHeader);
+    expect(resCronHeader.status).toBe(200);
+
+    // 3. Reject URL query parameter secret (WA-031)
     const reqQuery = new Request("http://localhost/api/cron/whatsapp-worker?secret=production-secret-token");
     const resQuery = await whatsappWorkerGET(reqQuery);
-    expect(resQuery.status).toBe(200);
+    expect(resQuery.status).toBe(401);
   });
 });

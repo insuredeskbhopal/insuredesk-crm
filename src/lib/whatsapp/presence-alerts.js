@@ -1,17 +1,23 @@
 import { enqueueMessage } from "./queue-manager";
+import { formatWhatsAppRecipient } from "./whatsapp-client";
 
 const MANAGEMENT_ALERT_PHONE = process.env.INTERNAL_WHATSAPP_ALERT_PHONE || "8818889660";
 
 /**
- * Normalizes phone numbers to standard 10 or 12 digit format
+ * Normalizes phone numbers consistently with the gateway E.164/India rules.
+ * Rejects group JIDs, LIDs, and invalid short/malformed numbers.
  */
 export function normalizePhone(rawPhone) {
   if (!rawPhone) return "";
-  let digits = String(rawPhone).replace(/\D/g, "");
-  if (digits.length === 10) {
-    digits = `91${digits}`;
+  try {
+    const normalized = formatWhatsAppRecipient(rawPhone);
+    if (!normalized || normalized.endsWith("@g.us") || normalized.endsWith("@lid")) {
+      return "";
+    }
+    return normalized;
+  } catch {
+    return "";
   }
-  return digits;
 }
 
 /**

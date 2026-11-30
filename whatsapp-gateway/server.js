@@ -11,12 +11,14 @@ import {
   pauseSession,
   deleteAccountSession,
   setPrimaryAccount,
+  updateAccountOwnerMetadata,
   createNewAccount,
   startConnection,
   listAllAccountsWithStatus,
   startAllAccounts,
   shutdownAllSessions,
   getSentIdempotencyStatus,
+  getGatewayVolumeLockStatus,
   getGatewayMetrics,
 } from "./baileys-manager.js";
 import { getAccount } from "./account-registry.js";
@@ -74,7 +76,25 @@ app.get(["/health", "/healthz"], (_req, res) => {
   if (isShuttingDown) {
     return res.status(503).json({ success: false, shuttingDown: true, timestamp: new Date() });
   }
-  res.json({ success: true, uptime: process.uptime(), timestamp: new Date() });
+  const sessionsDir = process.env.WHATSAPP_GATEWAY_SESSIONS_DIR || path.join(__dirname, "sessions");
+  let storageWritable = false;
+  try {
+    fs.mkdirSync(sessionsDir, { recursive: true });
+    fs.accessSync(sessionsDir, fs.constants.W_OK);
+    storageWritable = true;
+  } catch {
+    storageWritable = false;
+  }
+  const lockStatus = getGatewayVolumeLockStatus();
+  res.status(storageWritable ? 200 : 503).json({
+    success: storageWritable,
+    storageWritable,
+    volumeLockActive: lockStatus.active,
+    commitSha:
+      process.env.RAILWAY_GIT_COMMIT_SHA || process.env.GIT_COMMIT_SHA || "unknown",
+    uptime: process.uptime(),
+    timestamp: new Date(),
+  });
 });
 
 // ---- Reject new work while draining during graceful shutdown ----
@@ -99,10 +119,11 @@ app.get("/metrics", (_req, res) => {
 // ---- GET /messages/status/:key (Idempotency confirmation for interrupted sends) ----
 app.get("/messages/status/:key", (req, res) => {
   const key = String(req.params.key || "").trim();
+  const accountId = String(req.query.accountId || "").trim() || null;
   if (!key) {
     return res.status(400).json({ success: false, error: "Idempotency key is required" });
   }
-  const entry = getSentIdempotencyStatus(key);
+  const entry = getSentIdempotencyStatus(key, accountId);
   res.json({
     success: true,
     found: Boolean(entry),
@@ -112,7 +133,7 @@ app.get("/messages/status/:key", (req, res) => {
           recordedAt: entry.recordedAt,
           id: entry.result?.id || null,
           timestamp: entry.result?.timestamp || null,
-          accountId: entry.result?.accountId || null,
+          accountId: entry.result?.accountId || entry.accountId || null,
         }
       : null,
   });
@@ -220,6 +241,24 @@ app.post("/sessions/:id/set-default", (req, res) => {
   }
 });
 
+// PATCH /sessions/:id/ownership — sync CRM organization & owner changes to gateway registry
+const handleOwnershipSync = (req, res) => {
+  try {
+    const { organizationId, ownerUserId, ownerName, label } = req.body || {};
+    const updated = updateAccountOwnerMetadata(req.params.id, {
+      ...(organizationId !== undefined ? { organizationId } : {}),
+      ...(ownerUserId !== undefined ? { ownerUserId } : {}),
+      ...(ownerName !== undefined ? { ownerName } : {}),
+      ...(label !== undefined ? { label } : {}),
+    });
+    res.json({ success: true, account: updated });
+  } catch (err) {
+    res.status(404).json({ success: false, error: sanitizeErrorMessage(err) });
+  }
+};
+app.patch("/sessions/:id/ownership", handleOwnershipSync);
+app.post("/sessions/:id/ownership", handleOwnershipSync);
+
 // POST /sessions/:id/pause — disconnect WebSocket without deleting auth data
 app.post("/sessions/:id/pause", async (req, res) => {
   try {
@@ -284,21 +323,32 @@ app.get("/qr", (req, res) => {
 
 // GET /groups
 app.get("/groups", (req, res) => {
-  res.json(listGroups({ search: req.query.search, limit: req.query.limit, accountId: req.query.accountId }));
+  const accountId = String(req.query.accountId || "").trim();
+  if (!accountId) {
+    return res.status(400).json({ success: false, error: "Query parameter 'accountId' is required" });
+  }
+  res.json(listGroups({ search: req.query.search, limit: req.query.limit, accountId }));
 });
 
 // GET /groups/match?phone=...
 app.get("/groups/match", (req, res) => {
+  const accountId = String(req.query.accountId || "").trim();
+  if (!accountId) {
+    return res.status(400).json({ success: false, error: "Query parameter 'accountId' is required" });
+  }
   if (!req.query.phone) {
     return res.status(400).json({ success: false, error: "A customer phone number is required" });
   }
-  res.json(matchGroupsByPhone(req.query.phone, req.query.accountId));
+  res.json(matchGroupsByPhone(req.query.phone, accountId));
 });
 
 // POST /groups/refresh
 app.post("/groups/refresh", async (req, res) => {
   try {
-    const accountId = req.body?.accountId || req.query?.accountId || null;
+    const accountId = String(req.body?.accountId || req.query?.accountId || "").trim();
+    if (!accountId) {
+      return res.status(400).json({ success: false, error: "Field 'accountId' is required" });
+    }
     res.json(await refreshGroups(accountId));
   } catch (err) {
     console.error("[Gateway] group refresh error:", sanitizeErrorMessage(err));
@@ -306,22 +356,35 @@ app.post("/groups/refresh", async (req, res) => {
   }
 });
 
+function resolveSendErrorStatus(err) {
+  if (err?.code === "IDEMPOTENCY_CONFLICT") return 409;
+  const msg = String(err?.message || "");
+  if (/invalid whatsapp|is required|empty|exceeds maximum/i.test(msg)) return 400;
+  return 500;
+}
+
 // POST /send-text
 app.post("/send-text", async (req, res) => {
   try {
     const { to, content, accountId } = req.body || {};
+    const targetAccountId = String(accountId || "").trim();
+    if (!targetAccountId) {
+      return res
+        .status(400)
+        .json({ success: false, error: "Field 'accountId' is required" });
+    }
     if (!to || !content) {
       return res
         .status(400)
         .json({ success: false, error: "Fields 'to' and 'content' are required" });
     }
     const idempotencyKey = getRequestIdempotencyKey(req);
-    const result = await sendText(to, content, accountId, idempotencyKey);
+    const result = await sendText(to, content, targetAccountId, idempotencyKey);
     res.json(result);
   } catch (err) {
     console.error("[Gateway] send-text error:", sanitizeErrorMessage(err));
     res
-      .status(500)
+      .status(resolveSendErrorStatus(err))
       .json({ success: false, error: sanitizeErrorMessage(err, "Failed to send text") });
   }
 });
@@ -330,6 +393,13 @@ app.post("/send-text", async (req, res) => {
 app.post("/send-media", async (req, res) => {
   try {
     const { to, mediaBase64, filename, caption, type, accountId } = req.body || {};
+    const targetAccountId = String(accountId || "").trim();
+    if (!targetAccountId) {
+      return res.status(400).json({
+        success: false,
+        error: "Field 'accountId' is required",
+      });
+    }
     if (!to || !mediaBase64) {
       return res.status(400).json({
         success: false,
@@ -343,13 +413,13 @@ app.post("/send-media", async (req, res) => {
       filename || "file",
       caption || "",
       type || "document",
-      accountId,
+      targetAccountId,
       idempotencyKey,
     );
     res.json(result);
   } catch (err) {
     console.error("[Gateway] send-media error:", sanitizeErrorMessage(err));
-    res.status(500).json({
+    res.status(resolveSendErrorStatus(err)).json({
       success: false,
       error: sanitizeErrorMessage(err, "Failed to send media"),
     });
@@ -360,6 +430,10 @@ app.post("/send-media", async (req, res) => {
 app.post("/send-birthday-wish", async (req, res) => {
   try {
     const { to, name, caption, accountId } = req.body || {};
+    const targetAccountId = String(accountId || "").trim();
+    if (!targetAccountId) {
+      return res.status(400).json({ success: false, error: "Field 'accountId' is required" });
+    }
     if (!to) {
       return res.status(400).json({ success: false, error: "Field 'to' is required" });
     }
@@ -374,13 +448,13 @@ app.post("/send-birthday-wish", async (req, res) => {
       "birthday_greeting.png",
       caption || "",
       "image",
-      accountId,
+      targetAccountId,
       idempotencyKey,
     );
     res.json(result);
   } catch (err) {
     console.error("[Gateway] send-birthday-wish error:", sanitizeErrorMessage(err));
-    res.status(500).json({
+    res.status(resolveSendErrorStatus(err)).json({
       success: false,
       error: sanitizeErrorMessage(err, "Failed to send birthday wish"),
     });

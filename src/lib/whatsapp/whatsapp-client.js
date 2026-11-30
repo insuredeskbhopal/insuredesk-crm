@@ -72,20 +72,43 @@ function getGatewayConfig() {
 
 // ── Internal helpers ────────────────────────────────────────────────
 
-function formatRecipient(recipient) {
+const GROUP_JID_PATTERN = /^[a-z0-9._:-]+@g\.us$/i;
+const LID_JID_PATTERN = /^[0-9]{5,25}@lid$/i;
+
+export function formatWhatsAppRecipient(recipient) {
   if (!recipient) return "";
   const raw = recipient.toString().trim();
-  if (/^[a-z0-9._:-]+@g\.us$/i.test(raw)) return raw.toLowerCase();
+  if (GROUP_JID_PATTERN.test(raw)) return raw.toLowerCase();
   if (raw.toLowerCase().endsWith("@g.us")) throw new Error("Invalid WhatsApp group ID");
+  if (LID_JID_PATTERN.test(raw)) return raw.toLowerCase();
+  if (raw.toLowerCase().endsWith("@lid")) throw new Error("Invalid WhatsApp LID recipient");
 
-  let cleaned = raw.replace(/@(c\.us|s\.whatsapp\.net)$/i, "").replace(/\D/g, "");
-  if (cleaned.startsWith("0")) {
-    cleaned = cleaned.substring(1);
+  if (raw.includes("@") && !/@(c\.us|s\.whatsapp\.net)$/i.test(raw)) {
+    throw new Error("Invalid WhatsApp recipient identifier");
+  }
+
+  const withoutDomain = raw.replace(/@(c\.us|s\.whatsapp\.net)$/i, "");
+  if (/[a-z]/i.test(withoutDomain)) {
+    throw new Error("Invalid WhatsApp recipient phone number");
+  }
+
+  let cleaned = withoutDomain.replace(/\D/g, "");
+  if (cleaned.startsWith("00") && cleaned.length > 10) {
+    cleaned = cleaned.slice(2);
+  } else if (cleaned.length === 11 && cleaned.startsWith("0")) {
+    cleaned = cleaned.slice(1);
   }
   if (cleaned.length === 10) {
     cleaned = "91" + cleaned;
   }
+  if (cleaned.length < 8 || cleaned.length > 15 || /^0+$/.test(cleaned)) {
+    throw new Error("Invalid WhatsApp recipient phone number");
+  }
   return cleaned;
+}
+
+function formatRecipient(recipient) {
+  return formatWhatsAppRecipient(recipient);
 }
 
 export async function callGateway(method, endpoint, payload = null, requestOptions = {}) {
@@ -200,11 +223,12 @@ export async function callGateway(method, endpoint, payload = null, requestOptio
   return response.json();
 }
 
-export async function getWhatsAppMessageStatus(idempotencyKey) {
+export async function getWhatsAppMessageStatus(idempotencyKey, accountId = null) {
   const key = String(idempotencyKey || "").trim();
   if (!key) return null;
   try {
-    return await callGateway("GET", `messages/status/${encodeURIComponent(key)}`, null, {
+    const query = accountId ? `?accountId=${encodeURIComponent(accountId)}` : "";
+    return await callGateway("GET", `messages/status/${encodeURIComponent(key)}${query}`, null, {
       timeoutMs: 8000,
     });
   } catch {
@@ -246,6 +270,11 @@ export async function logoutWhatsAppSession(accountId) {
 export async function deleteWhatsAppSession(accountId) {
   if (!accountId) throw new Error("Account ID is required to delete session");
   return callGateway("DELETE", `sessions/${encodeURIComponent(accountId)}`);
+}
+
+export async function updateWhatsAppAccountOwner(accountId, ownership = {}) {
+  if (!accountId) throw new Error("Account ID is required to update ownership");
+  return callGateway("PATCH", `sessions/${encodeURIComponent(accountId)}/ownership`, ownership);
 }
 
 export async function getWhatsAppMetrics() {
@@ -440,9 +469,9 @@ export async function matchWhatsAppGroups(phone, accountId) {
   return { phone: result.phone || "", groups: Array.isArray(result.groups) ? result.groups : [] };
 }
 
-export async function refreshWhatsAppGroups(accountId = null) {
-  const payload = accountId ? { accountId } : {};
-  const groups = await callGateway("POST", "groups/refresh", payload);
+export async function refreshWhatsAppGroups(accountId) {
+  if (!accountId) throw new Error("A selected WhatsApp sender is required");
+  const groups = await callGateway("POST", "groups/refresh", { accountId });
   return Array.isArray(groups) ? groups : [];
 }
 

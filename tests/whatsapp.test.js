@@ -171,7 +171,7 @@ describe("WhatsApp Gateway REST Client Wrapper", () => {
       .mockResolvedValueOnce({ ok: true, json: () => Promise.resolve(groups) });
 
     await expect(getWhatsAppGroups({ accountId: "selected_account" })).resolves.toEqual(groups);
-    await expect(refreshWhatsAppGroups()).resolves.toEqual(groups);
+    await expect(refreshWhatsAppGroups("selected_account")).resolves.toEqual(groups);
     expect(fetch.mock.calls.at(-2)[0]).toContain("/groups");
     expect(fetch.mock.calls.at(-1)[0]).toContain("/groups/refresh");
   });

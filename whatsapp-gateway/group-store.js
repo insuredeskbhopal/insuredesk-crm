@@ -116,11 +116,17 @@ export function searchStoredGroups(search, limit = 30, accountId = null) {
     .slice(0, safeLimit);
 }
 
-export function markStoredGroupActivity(groupId, timestamp = new Date().toISOString()) {
+export function markStoredGroupActivity(groupId, timestamp = new Date().toISOString(), accountId = null) {
   const groups = getStoredGroups({ includeInactive: true });
-  const index = groups.findIndex((group) => group.groupId === groupId);
-  if (index < 0) return;
-  groups[index] = { ...groups[index], lastActivity: timestamp };
+  let changed = false;
+  for (let i = 0; i < groups.length; i++) {
+    const group = groups[i];
+    if (group.groupId === groupId && (!accountId || group.whatsappSessionId === accountId)) {
+      groups[i] = { ...group, lastActivity: timestamp };
+      changed = true;
+    }
+  }
+  if (!changed) return;
   cachedGroups = groups;
   activityDirty = true;
   globalThis.clearTimeout(activityWriteTimer);
@@ -132,6 +138,17 @@ export function markStoredGroupActivity(groupId, timestamp = new Date().toISOStr
       console.warn("[Groups] Failed to persist group activity:", error.message);
     }
   }, 5000);
+}
+
+export function removeStoredGroupsForAccount(accountId) {
+  if (!accountId) return 0;
+  const existing = getStoredGroups({ includeInactive: true });
+  const remaining = existing.filter((group) => group.whatsappSessionId !== accountId);
+  const removedCount = existing.length - remaining.length;
+  if (removedCount > 0) {
+    writeStore(remaining);
+  }
+  return removedCount;
 }
 
 export function flushStoredGroups() {

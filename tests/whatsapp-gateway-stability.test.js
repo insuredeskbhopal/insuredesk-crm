@@ -253,6 +253,20 @@ describe("WhatsApp Gateway & Delivery Stability Regression Suite (1-16)", () => 
       const unauth = await fetch(`http://127.0.0.1:${port}/status`);
       expect(unauth.status).toBe(401);
 
+      // Missing accountId returns 400 (WA-024: no silent global default sender fallback)
+      const missingAccountRes = await fetch(`http://127.0.0.1:${port}/send-text`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-api-key": "super-secret-api-key-canary",
+        },
+        body: JSON.stringify({
+          to: "919876543210",
+          content: "CONFIDENTIAL_CUSTOMER_POLICY_SECRET_BODY",
+        }),
+      });
+      expect(missingAccountRes.status).toBe(400);
+
       // Trigger error on /send-text with customer content canary; error log must NOT leak content or API key
       const sendErr = await fetch(`http://127.0.0.1:${port}/send-text`, {
         method: "POST",
@@ -263,6 +277,7 @@ describe("WhatsApp Gateway & Delivery Stability Regression Suite (1-16)", () => 
         body: JSON.stringify({
           to: "919876543210",
           content: "CONFIDENTIAL_CUSTOMER_POLICY_SECRET_BODY",
+          accountId: "insuredesk_session",
         }),
       });
       expect(sendErr.status).toBe(500);

@@ -1,8 +1,11 @@
 import { NextResponse } from "next/server";
+import dns from "node:dns/promises";
+import net from "node:net";
 import { resolveWhatsAppSender, requireWhatsAppStaff } from "@/lib/whatsapp/account-access";
 import { dispatchWhatsApp } from "@/lib/whatsapp/dispatch";
 
 export const runtime = "nodejs";
+const MAX_REMOTE_ATTACHMENT_BYTES = 15 * 1024 * 1024;
 
 function buildDefaultAgentSignature(session) {
   return [
@@ -41,32 +44,107 @@ function withAgentSignature(message, signature) {
   return `${text}\n\n${signOff}`;
 }
 
-function isSafeRemoteAttachmentUrl(rawUrl) {
-  try {
-    const parsed = new URL(String(rawUrl || "").trim());
-    if (parsed.protocol !== "https:" && !(process.env.NODE_ENV !== "production" && parsed.protocol === "http:")) {
-      return false;
-    }
-    const host = parsed.hostname.toLowerCase();
-    if (
-      !host ||
-      host === "localhost" ||
-      host === "0.0.0.0" ||
-      host === "::1" ||
-      host.startsWith("127.") ||
-      host.startsWith("10.") ||
-      host.startsWith("192.168.") ||
-      host.startsWith("169.254.") ||
-      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
-      host.endsWith(".local") ||
-      host.endsWith(".internal")
-    ) {
-      return false;
-    }
-    return true;
-  } catch {
+function isDisallowedIpAddress(ip) {
+  const cleanIp = String(ip || "").split("%")[0].trim().toLowerCase();
+  const ipVersion = net.isIP(cleanIp);
+  if (!ipVersion) return true;
+
+  if (cleanIp.startsWith("::ffff:")) {
+    return isDisallowedIpAddress(cleanIp.slice(7));
+  }
+
+  if (ipVersion === 6) {
+    if (cleanIp === "::" || cleanIp === "::1") return true;
+    // fc00::/7 (Unique local) & fe80::/10 (Link-local) & ff00::/8 (Multicast)
+    if (/^(fc|fd|fe[89ab]|ff)/i.test(cleanIp)) return true;
     return false;
   }
+
+  const parts = cleanIp.split(".").map((n) => Number.parseInt(n, 10));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return true;
+  }
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+  if (a === 169 && b === 254) return true; // Link-local / cloud metadata 169.254.0.0/16
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  return false;
+}
+
+async function validateRemoteAttachmentUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || "").trim());
+  } catch {
+    throw Object.assign(new Error("Invalid remote attachment URL"), { status: 400 });
+  }
+
+  if (
+    parsed.protocol !== "https:" &&
+    !(process.env.NODE_ENV !== "production" && parsed.protocol === "http:")
+  ) {
+    throw Object.assign(new Error("Remote attachments must use HTTPS"), { status: 400 });
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  if (
+    !host ||
+    host === "localhost" ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal")
+  ) {
+    throw Object.assign(new Error("Disallowed remote attachment host"), { status: 400 });
+  }
+
+  const allowedDomains = String(process.env.WHATSAPP_ALLOWED_MEDIA_DOMAINS || "")
+    .split(",")
+    .map((d) => d.trim().toLowerCase())
+    .filter(Boolean);
+  if (
+    allowedDomains.length > 0 &&
+    !allowedDomains.some((d) => host === d || host.endsWith(`.${d}`))
+  ) {
+    throw Object.assign(new Error("Remote attachment host is not in allowed media domains"), {
+      status: 400,
+    });
+  }
+
+  if (net.isIP(host)) {
+    if (isDisallowedIpAddress(host)) {
+      throw Object.assign(new Error("Private or internal IP addresses are not permitted"), {
+        status: 400,
+      });
+    }
+    return parsed.toString();
+  }
+
+  let resolved;
+  try {
+    resolved = await dns.lookup(host, { all: true });
+  } catch {
+    throw Object.assign(new Error("Could not resolve remote attachment hostname"), {
+      status: 400,
+    });
+  }
+
+  if (!Array.isArray(resolved) || resolved.length === 0) {
+    throw Object.assign(new Error("Remote attachment host returned no DNS records"), {
+      status: 400,
+    });
+  }
+
+  for (const record of resolved) {
+    if (isDisallowedIpAddress(record.address)) {
+      throw Object.assign(
+        new Error("Remote attachment resolved to a private or internal network address"),
+        { status: 400 },
+      );
+    }
+  }
+
+  return parsed.toString();
 }
 
 async function resolveAttachmentPayload(attachment = {}, session = null) {
@@ -138,28 +216,50 @@ async function resolveAttachmentPayload(attachment = {}, session = null) {
     }
   }
 
-  if (!attachmentUrl || !isSafeRemoteAttachmentUrl(attachmentUrl)) return null;
+  if (!attachmentUrl) return null;
+  const safeUrl = await validateRemoteAttachmentUrl(attachmentUrl);
 
-  try {
-    const response = await fetch(attachmentUrl, {
-      redirect: "error",
-      signal: AbortSignal.timeout(8000),
-    });
-    if (!response.ok) {
-      throw new Error(`Could not download attachment from ${attachmentUrl}`);
-    }
-
-    const buffer = Buffer.from(await response.arrayBuffer());
-    return {
-      mediaBase64: buffer.toString("base64"),
-      mediaType: attachmentType,
-      filename,
-      caption,
-    };
-  } catch (error) {
-    console.error("Failed to resolve quoted attachment:", error);
-    return null;
+  const response = await fetch(safeUrl, {
+    redirect: "error",
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!response.ok) {
+    throw Object.assign(new Error("Could not download remote attachment"), { status: 400 });
   }
+
+  const contentLength = Number.parseInt(response.headers?.get?.("content-length") || "", 10);
+  if (Number.isFinite(contentLength) && contentLength > MAX_REMOTE_ATTACHMENT_BYTES) {
+    throw Object.assign(new Error("Remote attachment exceeds maximum allowed size (15MB)"), {
+      status: 400,
+    });
+  }
+
+  const contentType = String(response.headers?.get?.("content-type") || "")
+    .split(";")[0]
+    .trim()
+    .toLowerCase();
+  const allowedMime =
+    contentType === "application/pdf" ||
+    contentType.startsWith("image/") ||
+    (!contentType && /\.(pdf|jpe?g|png|webp)$/i.test(filename)) ||
+    (contentType === "application/octet-stream" && /\.(pdf|jpe?g|png|webp)$/i.test(filename));
+  if (!allowedMime) {
+    throw Object.assign(new Error("Unsupported remote attachment file type"), { status: 400 });
+  }
+
+  const buffer = Buffer.from(await response.arrayBuffer());
+  if (buffer.length === 0 || buffer.length > MAX_REMOTE_ATTACHMENT_BYTES) {
+    throw Object.assign(new Error("Remote attachment size is invalid or exceeds 15MB limit"), {
+      status: 400,
+    });
+  }
+
+  return {
+    mediaBase64: buffer.toString("base64"),
+    mediaType: contentType === "application/pdf" ? "document" : attachmentType,
+    filename,
+    caption,
+  };
 }
 
 export async function POST(request) {
@@ -202,29 +302,26 @@ export async function POST(request) {
     const targetAccountId = await resolveWhatsAppSender(session);
     const idempotencyKey =
       request.headers?.get?.("x-idempotency-key") || body.idempotencyKey || null;
-    const context = {
+    const baseKey = idempotencyKey ? String(idempotencyKey).trim() : null;
+    const makeContext = (suffix = null) => ({
       userId: session.userId,
       organizationId: session.organizationId,
       accountId: targetAccountId,
       recipientName: body.recipientName,
-      ...(idempotencyKey ? { idempotencyKey: String(idempotencyKey).trim() } : {}),
-    };
-    const sendWhatsAppText = (to, message) => dispatchWhatsApp(context, "TEXT", to, message);
-    const sendWhatsAppImage = (to, data, filename, caption) =>
-      dispatchWhatsApp(context, "IMAGE", to, data, filename, caption);
-    const sendWhatsAppFile = (to, data, filename, caption) =>
-      dispatchWhatsApp(context, "PDF", to, data, filename, caption);
+      ...(baseKey ? { idempotencyKey: suffix ? `${baseKey}:${suffix}` : baseKey } : {}),
+    });
 
     // Render personalized birthday card directly in memory on-the-fly and dispatch
     if (body.attachBirthdayCard) {
       const { generateBirthdayCard } = await import("@/lib/birthday/card-renderer");
       const card = await generateBirthdayCard({ recipientName: body.recipientName || "Valued Client" });
-      const imgRes = await sendWhatsAppImage(
+      const imgRes = await dispatchWhatsApp(
+        makeContext("bday"),
+        "IMAGE",
         recipient,
         card.base64,
         "birthday_greeting.jpg",
         signedMessage,
-        targetAccountId,
       );
       return NextResponse.json({
         success: true,
@@ -242,39 +339,18 @@ export async function POST(request) {
     const responses = [];
 
     if (resolvedAttachments.length > 0) {
-      const primaryAttachment = resolvedAttachments[0];
-      const captionText = signedMessage || primaryAttachment.caption || "";
-
-      if (primaryAttachment.mediaType === "document") {
-        const docRes = await sendWhatsAppFile(
-          recipient,
-          primaryAttachment.mediaBase64,
-          primaryAttachment.filename,
-          captionText,
-          targetAccountId,
-        );
-        responses.push(docRes);
-      } else {
-        const imgRes = await sendWhatsAppImage(
-          recipient,
-          primaryAttachment.mediaBase64,
-          primaryAttachment.filename,
-          captionText,
-          targetAccountId,
-        );
-        responses.push(imgRes);
-      }
-
-      for (let i = 1; i < resolvedAttachments.length; i++) {
+      for (let i = 0; i < resolvedAttachments.length; i++) {
         const att = resolvedAttachments[i];
+        const attCaption = i === 0 ? signedMessage || att.caption || "" : att.caption;
+        const attContext = makeContext(resolvedAttachments.length > 1 ? `att:${i}` : null);
         const attRes =
           att.mediaType === "document"
-            ? await sendWhatsAppFile(recipient, att.mediaBase64, att.filename, att.caption, targetAccountId)
-            : await sendWhatsAppImage(recipient, att.mediaBase64, att.filename, att.caption, targetAccountId);
+            ? await dispatchWhatsApp(attContext, "PDF", recipient, att.mediaBase64, att.filename, attCaption)
+            : await dispatchWhatsApp(attContext, "IMAGE", recipient, att.mediaBase64, att.filename, attCaption);
         responses.push(attRes);
       }
     } else if (signedMessage) {
-      const textRes = await sendWhatsAppText(recipient, signedMessage, targetAccountId);
+      const textRes = await dispatchWhatsApp(makeContext(), "TEXT", recipient, signedMessage);
       responses.push(textRes);
     }
 

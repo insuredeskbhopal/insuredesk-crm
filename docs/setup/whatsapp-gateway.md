@@ -19,9 +19,12 @@ Navigate to the `whatsapp-gateway` directory on your server and ensure the `.env
 ```ini
 WHATSAPP_GATEWAY_PORT=8090
 WHATSAPP_GATEWAY_HOST=127.0.0.1
+WHATSAPP_GATEWAY_SESSIONS_DIR=/data
 WHATSAPP_GATEWAY_API_KEY=<generate-a-strong-private-api-key>
+WHATSAPP_WEBHOOK_URL=https://bimaheadquarter.com/api/operations/whatsapp/webhook
+WHATSAPP_WEBHOOK_SECRET=<generate-a-strong-webhook-hmac-secret>
 ```
-*(Alternatively, the gateway will automatically read the shared `.env` from the CRM parent folder if no gateway-specific `.env` is present).*
+*(Important: The WhatsApp gateway owns Signal Protocol ratchets stored on its persistent volume and MUST run strictly as a single replica `numReplicas: 1`. An exclusive `.gateway-owner.lock` lease on `WHATSAPP_GATEWAY_SESSIONS_DIR` enforces single-writer safety. Registry and group metadata snapshots are automatically backed up under `<sessionsDir>/backups/`.)*
 
 ### Step 3: Install Dependencies
 Run the installation inside the gateway folder:
@@ -59,8 +62,9 @@ Update your CRM's production `.env` file on `bimaheadquarter.com`:
 # WhatsApp Baileys Gateway Configuration
 WHATSAPP_GATEWAY_URL=http://localhost:8090
 WHATSAPP_GATEWAY_API_KEY=<generate-a-strong-private-api-key>
+WHATSAPP_WEBHOOK_SECRET=<generate-a-strong-webhook-hmac-secret>
 
-# Cron Worker Secret (for security)
+# Cron Worker Secret (header authentication only)
 CRON_SECRET=your_secure_cron_secret_here
 ```
 
@@ -124,15 +128,17 @@ CRM users select groups by name. Group IDs are kept internal and never need to b
 To automatically send birthday greetings and renewal notices, configure two cron schedules (using a cron provider, Vercel cron, or a local system crontab on the VPS):
 
 ### 1. Queue Generator (Runs Daily at 9:00 AM IST / 3:30 AM UTC)
-Triggers birthday scans and renewal scans, creating `PENDING` items in the database queue:
+Triggers birthday scans and renewal scans, creating `PENDING` items in the database queue (pass secrets via headers, never URL query parameters):
 ```bash
-curl -X GET "https://bimaheadquarter.com/api/cron/whatsapp-worker?secret=your_secure_cron_secret_here&runScans=true"
+curl -X GET "https://bimaheadquarter.com/api/cron/whatsapp-worker?runScans=true" \
+  -H "Authorization: Bearer your_secure_cron_secret_here"
 ```
 
 ### 2. Queue Processor (Runs Every 5-10 Minutes)
 Sequentially processes pending messages in the queue, implementing strict anti-spam delays (8-12 seconds spacing between sends):
 ```bash
-curl -X GET "https://bimaheadquarter.com/api/cron/whatsapp-worker?secret=your_secure_cron_secret_here"
+curl -X GET "https://bimaheadquarter.com/api/cron/whatsapp-worker" \
+  -H "Authorization: Bearer your_secure_cron_secret_here"
 ```
 
 

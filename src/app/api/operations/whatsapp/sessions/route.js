@@ -14,6 +14,7 @@ import {
   connectWhatsAppSession,
   logoutWhatsAppSession,
   deleteWhatsAppSession,
+  updateWhatsAppAccountOwner,
   getWhatsAppMetrics,
 } from "@/lib/whatsapp/whatsapp-client";
 export const runtime = "nodejs";
@@ -100,14 +101,25 @@ export async function POST(request) {
         ownerName: session.name || session.email,
       });
       if (!result.success || !result.account?.id) throw new Error(result.error || "Could not link account");
-      await prisma.whatsAppAccount.create({
-        data: {
-          id: result.account.id,
-          label: result.account.label,
-          ownerUserId: session.userId,
-          organizationId: session.organizationId,
-        },
-      });
+      try {
+        await prisma.whatsAppAccount.create({
+          data: {
+            id: result.account.id,
+            label: result.account.label,
+            ownerUserId: session.userId,
+            organizationId: session.organizationId,
+          },
+        });
+      } catch (dbError) {
+        // WA-026: Compensating rollback so orphaned gateway sessions never linger without CRM DB records
+        await deleteWhatsAppSession(result.account.id).catch((rollbackErr) => {
+          console.warn(
+            `Rollback delete failed for gateway session '${result.account.id}':`,
+            rollbackErr?.message || rollbackErr,
+          );
+        });
+        throw dbError;
+      }
       await logAudit({
         action: "WHATSAPP_ACCOUNT_LINKED",
         entityType: "WhatsAppAccount",
@@ -135,14 +147,17 @@ export async function POST(request) {
         return NextResponse.json({ error: "Account is unavailable" }, { status: 403 });
       // Import connection identity, without inventing its original owner.
       try {
-        await prisma.whatsAppAccount.create({
-          data: {
-            id: account.id,
-            label: account.label,
-            organizationId: session.organizationId,
-            access: { create: { userId: session.userId } },
-          },
-        });
+            await prisma.whatsAppAccount.create({
+              data: {
+                id: account.id,
+                label: account.label,
+                organizationId: session.organizationId,
+                access: { create: { userId: session.userId } },
+              },
+            });
+            await updateWhatsAppAccountOwner(account.id, {
+              organizationId: session.organizationId || null,
+            }).catch(() => {});
       } catch (error) {
         if (error.code !== "P2002") throw error;
         const existing = await prisma.whatsAppAccount.findFirst({
@@ -192,9 +207,19 @@ export async function POST(request) {
               { error: "Choose an active staff member in your organization" },
               { status: 400 },
             );
-          if (action === "assign-owner")
+          if (action === "assign-owner") {
             await prisma.whatsAppAccount.update({ where: { id: accountId }, data: { ownerUserId } });
-          else if (allowed === true)
+            await updateWhatsAppAccountOwner(accountId, {
+              organizationId: session.organizationId || null,
+              ownerUserId: ownerUserId ?? null,
+              ownerName: target ? target.name || target.email || null : null,
+            }).catch((syncErr) => {
+              console.warn(
+                `Gateway ownership sync notice for '${accountId}':`,
+                syncErr?.message || syncErr,
+              );
+            });
+          } else if (allowed === true)
             await prisma.whatsAppAccountAccess.createMany({
               data: { accountId, userId },
               skipDuplicates: true,

@@ -15,52 +15,54 @@ const OPEN_TASK_STATUSES = [
   "ESCALATED",
 ];
 
-// Helper to format dates nicely for messages (DD-MM-YYYY)
-function formatDate(dateStr) {
-  if (!dateStr) return 'N/A';
-  try {
-    const d = new Date(dateStr);
-    if (isNaN(d.getTime())) return dateStr;
-    const day = String(d.getDate()).padStart(2, '0');
-    const month = String(d.getMonth() + 1).padStart(2, '0');
-    const year = d.getFullYear();
-    return `${day}-${month}-${year}`;
-  } catch {
-    return dateStr;
-  }
+// Resolve calendar year/month/day strictly in Asia/Kolkata (IST) regardless of server container TZ
+function getIstDateParts(value = new Date()) {
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(date);
+  const year = Number(parts.find((p) => p.type === "year")?.value);
+  const month = Number(parts.find((p) => p.type === "month")?.value);
+  const day = Number(parts.find((p) => p.type === "day")?.value);
+  if (!year || !month || !day) return null;
+  return {
+    year,
+    month,
+    day,
+    isoDate: `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`,
+    ddMmYyyy: `${String(day).padStart(2, "0")}-${String(month).padStart(2, "0")}-${year}`,
+    utcMidnightMs: Date.UTC(year, month - 1, day),
+  };
 }
 
-// Calculate days left until a date
-function calculateDaysLeft(dateStr) {
+// Helper to format dates nicely in IST (DD-MM-YYYY)
+function formatDate(dateStr) {
+  if (!dateStr) return "N/A";
+  const parts = getIstDateParts(dateStr);
+  return parts ? parts.ddMmYyyy : dateStr;
+}
+
+// Calculate days left until a date strictly on IST calendar boundaries
+function calculateDaysLeft(dateStr, referenceDate = new Date()) {
   if (!dateStr) return null;
-  try {
-    const expiry = new Date(dateStr);
-    if (isNaN(expiry.getTime())) return null;
-
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    expiry.setHours(0, 0, 0, 0);
-
-    const diffTime = expiry.getTime() - today.getTime();
-    return Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-  } catch {
-    return null;
-  }
+  const expiryParts = getIstDateParts(dateStr);
+  const todayParts = getIstDateParts(referenceDate);
+  if (!expiryParts || !todayParts) return null;
+  return Math.round((expiryParts.utcMidnightMs - todayParts.utcMidnightMs) / (1000 * 60 * 60 * 24));
 }
 
 // Triggers daily birthday wishes queueing
 export async function triggerDailyBirthdays({ organizationId = undefined, initiatedByUserId = null } = {}) {
-  console.log('Running daily birthday automation scan...');
+  console.log("Running daily birthday automation scan...");
 
-  // Get current date in IST (UTC + 5:30)
-  const now = new Date();
-  const utc = now.getTime() + now.getTimezoneOffset() * 60000;
-  const ist = new Date(utc + 3600000 * 5.5);
-  const currentMonth = ist.getMonth(); // 0-11
-  const currentDate = ist.getDate();   // 1-31
-  const currentYear = ist.getFullYear();
-
-  const todayStr = `${currentYear}-${String(currentMonth + 1).padStart(2, '0')}-${String(currentDate).padStart(2, '0')}`;
+  const istNow = getIstDateParts(new Date());
+  const currentMonth = istNow.month; // 1-12
+  const currentDate = istNow.day; // 1-31
+  const todayStr = istNow.isoDate;
 
   // Find all customers with a non-null DOB
   const customers = await prisma.customerProfile.findMany({
@@ -79,52 +81,60 @@ export async function triggerDailyBirthdays({ organizationId = undefined, initia
     },
   });
 
-
-
+  const orgNameCache = new Map();
+  const templateCache = new Map();
   let queuedCount = 0;
+  let failedCount = 0;
 
   for (const customer of customers) {
-    const dob = new Date(customer.dob);
-    if (dob.getMonth() === currentMonth && dob.getDate() === currentDate) {
-      // It's this customer's birthday!
-      if (!customer.phone) continue; // Birthday wishes are client-facing, so a client phone is required
-      const orgId = customer.organizationId || organizationId;
+    const dobParts = getIstDateParts(customer.dob);
+    if (!dobParts || dobParts.month !== currentMonth || dobParts.day !== currentDate) {
+      continue;
+    }
+    if (!customer.phone) continue;
 
-      // Get organization name
-      const org = orgId
-        ? await prisma.organization.findUnique({
-            where: { id: orgId },
-            select: { name: true },
-          })
-        : null;
-      const companyName = org?.name || 'Bima Headquarter';
+    const orgId = customer.organizationId || organizationId;
+    try {
+      let companyName = orgNameCache.get(orgId);
+      if (companyName === undefined) {
+        const org = orgId
+          ? await prisma.organization.findUnique({
+              where: { id: orgId },
+              select: { name: true },
+            })
+          : null;
+        companyName = org?.name || "Bima Headquarter";
+        orgNameCache.set(orgId, companyName);
+      }
 
-      // Load template
-      const template = await prisma.whatsAppTemplate.findFirst({
-        where: {
-          name: 'birthday_wish',
-          OR: [
-            ...(orgId ? [{ organizationId: orgId }] : []),
-            { organizationId: null },
-          ],
-        },
-        orderBy: { organizationId: 'desc' }, // Specific organization template first
-      });
+      let template = templateCache.get(orgId);
+      if (template === undefined) {
+        template = await prisma.whatsAppTemplate.findFirst({
+          where: {
+            name: "birthday_wish",
+            OR: [
+              ...(orgId ? [{ organizationId: orgId }] : []),
+              { organizationId: null },
+            ],
+          },
+          orderBy: { organizationId: "desc" },
+        });
+        templateCache.set(orgId, template || null);
+      }
 
-      const customerDisplayName = customer.contactPersonName || customer.name || 'Valued Customer';
+      const customerDisplayName = customer.contactPersonName || customer.name || "Valued Customer";
+      const templateBody =
+        template?.body ||
+        "Dear {{customerName}},\n\nWishing you a very Happy Birthday! 🎂 May this special day bring you joy, good health, and prosperity.\n\nWarm regards,\n*Team Bima Headquarter by InsureDesk IMF Pvt. Ltd.*";
 
-      // Compile template variables
-      const templateBody = template?.body || 'Dear {{customerName}},\n\nWishing you a very Happy Birthday! 🎂 May this special day bring you joy, good health, and prosperity.\n\nWarm regards,\n*Team Bima Headquarter by InsureDesk IMF Pvt. Ltd.*';
-      
       const variables = {
         customerName: customerDisplayName,
-        companyName: companyName,
+        companyName,
       };
 
-      // Compile body
       let bodyText = templateBody;
       for (const [key, val] of Object.entries(variables)) {
-        const regex = new RegExp(`\\{\\{\\s*${key}\\s*\\}\\}`, 'g');
+        const regex = new RegExp(`\\{\\{\\s*${key}\\s*\\}\\}`, "g");
         bodyText = bodyText.replace(regex, val);
       }
 
@@ -135,10 +145,10 @@ export async function triggerDailyBirthdays({ organizationId = undefined, initia
         organizationId: orgId,
         recipientPhone: customer.phone,
         recipientName: customerDisplayName,
-        messageType: 'IMAGE',
+        messageType: "IMAGE",
         messageBody: bodyText,
-        mediaUrl: null, // Keep null in DB to avoid database burden; rendered on-the-fly in RAM
-        fileName: 'birthday_greeting.png',
+        mediaUrl: null,
+        fileName: "birthday_greeting.png",
         caption: bodyText,
         uniqueKey,
       });
@@ -146,26 +156,27 @@ export async function triggerDailyBirthdays({ organizationId = undefined, initia
       if (enqueueResult.success) {
         queuedCount++;
       }
+    } catch (customerErr) {
+      failedCount++;
+      console.warn(
+        `[Automations] Birthday enqueue isolated failure for customer ${customer.id}:`,
+        customerErr?.message || customerErr,
+      );
     }
   }
 
-  console.log(`Birthday scan complete. Queued ${queuedCount} messages.`);
-  return { queuedCount };
+  console.log(`Birthday scan complete. Queued ${queuedCount} messages (isolated failures: ${failedCount}).`);
+  return { queuedCount, failedCount };
 }
 
 // Triggers upcoming renewals scan. These automated renewal alerts are internal only;
 // agents can still manually send WhatsApp reminders to clients from the UI.
 export async function triggerUpcomingRenewals({ organizationId, initiatedByUserId = null } = {}) {
-  console.log('Running internal upcoming renewals scan...');
+  console.log("Running internal upcoming renewals scan...");
 
   const now = new Date();
-  const utc = now.getTime() + now.getTimezoneOffset() * 60000;
-  const ist = new Date(utc + 3600000 * 5.5);
-  const currentMonth = ist.getMonth();
-  const currentDate = ist.getDate();
-  const currentYear = ist.getFullYear();
-
-  const todayStr = `${currentYear}-${String(currentMonth + 1).padStart(2, '0')}-${String(currentDate).padStart(2, '0')}`;
+  const istNow = getIstDateParts(now);
+  const todayStr = istNow.isoDate;
   const autoLostCount = await moveOverdueRenewalsToLost({ organizationId, referenceDate: now });
 
   // Find all active policy records
@@ -175,7 +186,7 @@ export async function triggerUpcomingRenewals({ organizationId, initiatedByUserI
       isActivePolicy: true,
       ...(organizationId !== undefined ? { organizationId } : {}),
       renewalStatus: {
-        notIn: ['RENEWED', 'LOST', 'NOT_INTERESTED', 'WRONG_NUMBER', 'RENEWED_ELSEWHERE'],
+        notIn: ["RENEWED", "LOST", "NOT_INTERESTED", "WRONG_NUMBER", "RENEWED_ELSEWHERE"],
       },
     },
     select: {
@@ -189,8 +200,9 @@ export async function triggerUpcomingRenewals({ organizationId, initiatedByUserI
     },
   });
 
-  const thresholds = [30, 15, 7, 0]; // Remind 30 days, 15 days, 7 days, and on the day of expiry
+  const thresholds = [30, 15, 7, 0];
   let queuedCount = 0;
+  let failedCount = 0;
 
   for (const rawPolicy of policies) {
     const orgId = rawPolicy.organizationId;
@@ -200,64 +212,77 @@ export async function triggerUpcomingRenewals({ organizationId, initiatedByUserI
     const expiryDate = policy.expiryDate;
     if (!expiryDate) continue;
 
-    const daysLeft = calculateDaysLeft(expiryDate);
+    const daysLeft = calculateDaysLeft(expiryDate, now);
     if (daysLeft === null || !thresholds.includes(daysLeft)) continue;
 
-    const customerDisplayName = policy.contactPerson || policy.insuredName || 'Valued Customer';
-    const daysLeftText = daysLeft === 0 ? 'today' : `${daysLeft} days`;
+    const customerDisplayName = policy.contactPerson || policy.insuredName || "Valued Customer";
+    const daysLeftText = daysLeft === 0 ? "today" : `${daysLeft} days`;
     const bodyText = [
       "Internal confidential CRM alert.",
       "",
       `Renewal follow-up pending for ${customerDisplayName}.`,
-      `Policy: ${policy.policyNumber || 'N/A'}`,
-      `Type: ${policy.policyType || rawPolicy.selectedPolicyType || 'insurance'}`,
+      `Policy: ${policy.policyNumber || "N/A"}`,
+      `Type: ${policy.policyType || rawPolicy.selectedPolicyType || "insurance"}`,
       `Expiry: ${formatDate(expiryDate)} (${daysLeftText})`,
       policy.assignedTo ? `Assigned to: ${policy.assignedTo}` : null,
       "",
       "Do not forward this automated internal update to the client.",
-    ].filter(Boolean).join("\n");
+    ]
+      .filter(Boolean)
+      .join("\n");
 
     const uniqueKey = `internal-renewal:${rawPolicy.id}:${daysLeft}days:${todayStr}`;
 
-    const enqueueResult = await enqueueMessage({
+    try {
+      const enqueueResult = await enqueueMessage({
         initiatedByUserId,
-      organizationId: orgId,
-      recipientPhone: INTERNAL_AUTOMATION_PHONE,
-      recipientName: 'Internal Operations',
-      messageType: 'TEXT',
-      messageBody: bodyText,
-      mediaUrl: null,
-      fileName: null,
-      caption: null,
-      uniqueKey,
-    });
+        organizationId: orgId,
+        recipientPhone: INTERNAL_AUTOMATION_PHONE,
+        recipientName: "Internal Operations",
+        messageType: "TEXT",
+        messageBody: bodyText,
+        mediaUrl: null,
+        fileName: null,
+        caption: null,
+        uniqueKey,
+      });
 
-    if (enqueueResult.success) {
-      queuedCount++;
+      if (enqueueResult.success) {
+        queuedCount++;
+      }
+    } catch (renewalErr) {
+      failedCount++;
+      console.warn(
+        `[Automations] Renewal alert isolated failure for policy ${rawPolicy.id}:`,
+        renewalErr?.message || renewalErr,
+      );
     }
   }
 
-  console.log(`Internal renewal notice scan complete. Queued ${queuedCount} messages.`);
-  return { queuedCount, autoLostCount };
+  console.log(`Internal renewal notice scan complete. Queued ${queuedCount} messages (isolated failures: ${failedCount}).`);
+  return { queuedCount, autoLostCount, failedCount };
 }
 
 export async function triggerInternalOperationsDigest({ organizationId = undefined, initiatedByUserId = null } = {}) {
-  console.log('Running internal operations WhatsApp digest scan...');
+  console.log("Running internal operations WhatsApp digest scan...");
 
   const now = new Date();
-  const todayEnd = new Date(now);
-  todayEnd.setHours(23, 59, 59, 999);
-  const todayStr = now.toISOString().slice(0, 10);
+  const istNow = getIstDateParts(now);
+  // End of IST calendar day in UTC epoch ms (23:59:59.999 IST = UTC - 5h30m from UTC 23:59:59.999)
+  const todayEnd = new Date(
+    Date.UTC(istNow.year, istNow.month - 1, istNow.day, 23, 59, 59, 999) - 5.5 * 3600 * 1000,
+  );
+  const todayStr = istNow.isoDate;
 
   const tasks = await prisma.task.findMany({
     where: {
       archivedAt: null,
       status: { in: OPEN_TASK_STATUSES },
-      type: { in: ['FOLLOW_UP', 'CALL', 'RENEWAL', 'CLAIM'] },
+      type: { in: ["FOLLOW_UP", "CALL", "RENEWAL", "CLAIM"] },
       dueAt: { lte: todayEnd },
       ...(organizationId !== undefined ? { organizationId } : {}),
     },
-    orderBy: [{ dueAt: 'asc' }, { updatedAt: 'desc' }],
+    orderBy: [{ dueAt: "asc" }, { updatedAt: "desc" }],
     take: 200,
     select: {
       id: true,
@@ -279,20 +304,21 @@ export async function triggerInternalOperationsDigest({ organizationId = undefin
   }
 
   let queuedCount = 0;
+  let failedCount = 0;
 
-  for (const [organizationId, orgTasks] of tasksByOrg.entries()) {
+  for (const [orgId, orgTasks] of tasksByOrg.entries()) {
     const counts = orgTasks.reduce(
       (acc, task) => {
         acc[task.type] = (acc[task.type] || 0) + 1;
         return acc;
       },
-      { FOLLOW_UP: 0, CALL: 0, RENEWAL: 0, CLAIM: 0 }
+      { FOLLOW_UP: 0, CALL: 0, RENEWAL: 0, CLAIM: 0 },
     );
 
     const taskLines = orgTasks.slice(0, 12).map((task, index) => {
-      const due = task.dueAt ? formatDate(task.dueAt) : 'N/A';
-      const customer = task.customerName ? ` - ${task.customerName}` : '';
-      const policy = task.policyNumber ? ` (${task.policyNumber})` : '';
+      const due = task.dueAt ? formatDate(task.dueAt) : "N/A";
+      const customer = task.customerName ? ` - ${task.customerName}` : "";
+      const policy = task.policyNumber ? ` (${task.policyNumber})` : "";
       return `${index + 1}. [${task.type}] ${task.title}${customer}${policy} | Due: ${due} | ${task.priority}`;
     });
 
@@ -308,23 +334,33 @@ export async function triggerInternalOperationsDigest({ organizationId = undefin
       orgTasks.length > taskLines.length ? `...and ${orgTasks.length - taskLines.length} more.` : null,
       "",
       "Do not forward this automated internal update to clients.",
-    ].filter(Boolean).join("\n");
+    ]
+      .filter(Boolean)
+      .join("\n");
 
-    const enqueueResult = await enqueueMessage({
+    try {
+      const enqueueResult = await enqueueMessage({
         initiatedByUserId,
-      organizationId,
-      recipientPhone: INTERNAL_AUTOMATION_PHONE,
-      recipientName: 'Internal Operations',
-      messageType: 'TEXT',
-      messageBody: bodyText,
-      uniqueKey: `internal-operations-digest:${organizationId}:${todayStr}`,
-    });
+        organizationId: orgId,
+        recipientPhone: INTERNAL_AUTOMATION_PHONE,
+        recipientName: "Internal Operations",
+        messageType: "TEXT",
+        messageBody: bodyText,
+        uniqueKey: `internal-operations-digest:${orgId}:${todayStr}`,
+      });
 
-    if (enqueueResult.success) {
-      queuedCount++;
+      if (enqueueResult.success) {
+        queuedCount++;
+      }
+    } catch (digestErr) {
+      failedCount++;
+      console.warn(
+        `[Automations] Digest enqueue isolated failure for org ${orgId}:`,
+        digestErr?.message || digestErr,
+      );
     }
   }
 
-  console.log(`Internal operations digest scan complete. Queued ${queuedCount} messages.`);
-  return { queuedCount };
+  console.log(`Internal operations digest scan complete. Queued ${queuedCount} messages (isolated failures: ${failedCount}).`);
+  return { queuedCount, failedCount };
 }
