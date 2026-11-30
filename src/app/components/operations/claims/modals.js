@@ -38,10 +38,11 @@ export function ClaimRemarkModal({
         <header className="claims-action-modal__header">
           <div className="claims-remark-modal-titlebar">
             <Image
-              src="/brand/main-logo-wide.webp"
+              src="/brand/main-logo-wide.svg"
               alt="Bima Headquarter"
               width={133}
               height={74}
+              unoptimized
               className="claims-remark-modal-logo"
             />
             <div className="claims-remark-modal-titlecopy">

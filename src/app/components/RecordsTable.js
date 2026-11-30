@@ -692,7 +692,7 @@ export default function RecordsTable({
               <p>Policy Record Details</p>
               <h1>${record.policyNumber || "No Policy Number"}</h1>
             </div>
-            <img src="${window.location.origin}/brand/main-logo-wide.webp" alt="Bima Headquarter" class="print-logo" />
+            <img src="${window.location.origin}/brand/main-logo-wide.svg" alt="Bima Headquarter" class="print-logo" />
           </div>
           
           ${renderPrintSection("General Information", [

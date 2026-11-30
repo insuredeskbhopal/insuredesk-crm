@@ -263,10 +263,11 @@ export default function AddEndorsementModal({ record, onClose, onSuccess, onRedi
         >
           <div style={{ display: "flex", alignItems: "center", gap: "16px" }}>
             <Image
-              src="/brand/main-logo-wide.webp"
+              src="/brand/main-logo-wide.svg"
               alt="Bima Headquarter"
               width={133}
               height={74}
+              unoptimized
               style={{ height: "64px", width: "auto", objectFit: "contain" }}
             />
             <div style={{ borderLeft: "1px solid #e2e8f0", paddingLeft: "16px" }}>

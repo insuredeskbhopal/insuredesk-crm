@@ -10,13 +10,19 @@ export default function LandingEffects() {
     const mainNav = document.getElementById("mainNav");
     const handleNavScroll = () => {
       if (!mainNav) return;
-      if (window.scrollY > 16) {
+      const lightHero = document.querySelector("#hero, .about-hero-section, .contact-hero");
+      const isPastHero = lightHero
+        ? lightHero.getBoundingClientRect().bottom <= 24
+        : window.scrollY > 16;
+
+      if (isPastHero) {
         mainNav.classList.add("scrolled");
       } else {
         mainNav.classList.remove("scrolled");
       }
     };
     window.addEventListener("scroll", handleNavScroll, { passive: true });
+    window.addEventListener("resize", handleNavScroll, { passive: true });
     handleNavScroll();
 
     const prefersReducedMotion =
@@ -228,6 +234,7 @@ export default function LandingEffects() {
     return () => {
       document.body.classList.remove("landing-page");
       window.removeEventListener("scroll", handleNavScroll);
+      window.removeEventListener("resize", handleNavScroll);
       revealObserver.disconnect();
       if (statsObserver) statsObserver.disconnect();
       counterAnimationFrames.forEach((id) => window.cancelAnimationFrame(id));

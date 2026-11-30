@@ -568,7 +568,7 @@ export default function ClientLoginPage() {
 
           <div className="client-login-card">
             <div className="client-logo">
-              <Image src="/brand/main-logo-wide.webp" alt="Bima Headquarter" width={440} height={224} priority />
+              <Image src="/brand/main-logo-wide.svg" alt="Bima Headquarter" width={440} height={224} priority unoptimized />
             </div>
 
             <div className="client-login-heading">

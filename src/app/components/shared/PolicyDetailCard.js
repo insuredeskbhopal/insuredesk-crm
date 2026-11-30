@@ -301,10 +301,11 @@ export default function PolicyDetailCard({
           <div className="tb-modal-header-content" style={{ display: "flex", alignItems: "center", gap: "16px" }}>
             <Image
               className="tb-modal-logo"
-              src="/brand/main-logo-wide.webp"
+              src="/brand/main-logo-wide.svg"
               alt="Bima Headquarter"
               width={133}
               height={74}
+              unoptimized
               style={{ height: "74px", width: "auto", objectFit: "contain" }}
             />
             <div className="tb-modal-header-text" style={{ borderLeft: "1px solid #e2e8f0", paddingLeft: "16px" }}>

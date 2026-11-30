@@ -161,7 +161,7 @@ export default function ServiceDetailPage({ service }) {
             <div className="service-advisor-card">
               <div className="service-advisor-top-brand">
                 <Image
-                  src="/brand/main-logo-wide.webp"
+                  src="/brand/main-logo-wide.svg"
                   alt="Bima Headquarter Logo"
                   width={160}
                   height={38}

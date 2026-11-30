@@ -129,7 +129,7 @@ export function buildClaimPrintHtml(record, origin = "") {
             <p>Claim Record Details</p>
             <h1>${escapeHtml(record.claimNo || "No Claim Number")}</h1>
           </div>
-          <img src="${escapeHtml(`${origin}/brand/main-logo-wide.webp`)}" alt="Bima Headquarter" class="print-logo" />
+          <img src="${escapeHtml(`${origin}/brand/main-logo-wide.svg`)}" alt="Bima Headquarter" class="print-logo" />
         </div>
 
         ${renderPrintSection("General Information", [

@@ -700,6 +700,75 @@
   }
 }
 
+/* Transparent navbar at top of light hero sections; scrolls with hero then pins frosted white below hero */
+@keyframes navScrolledReveal {
+  from {
+    opacity: 0;
+    transform: translateY(-100%);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.landing-shell:has(#hero) nav#mainNav.landing-premium-nav:not(.scrolled),
+.landing-shell:has(.about-hero-section) nav#mainNav.landing-premium-nav:not(.scrolled),
+.landing-shell:has(.contact-hero) nav#mainNav.landing-premium-nav:not(.scrolled) {
+  position: absolute !important;
+  top: 0 !important;
+  left: 0 !important;
+  right: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  border-bottom: 0 !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+.landing-shell:has(#hero) nav#mainNav.landing-premium-nav.scrolled,
+.landing-shell:has(.about-hero-section) nav#mainNav.landing-premium-nav.scrolled,
+.landing-shell:has(.contact-hero) nav#mainNav.landing-premium-nav.scrolled {
+  animation: navScrolledReveal 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.landing-shell:has(#hero) .landing-nav-spacer,
+.landing-shell:has(.about-hero-section) .landing-nav-spacer,
+.landing-shell:has(.contact-hero) .landing-nav-spacer {
+  display: none !important;
+  height: 0 !important;
+}
+
+.landing-shell:has(#hero) #hero {
+  min-height: 100vh;
+  min-height: 100svh;
+  padding-top: 112px !important;
+}
+
+.landing-shell:has(.contact-hero) .contact-hero {
+  padding-top: 124px;
+}
+
+@media (max-width: 900px) {
+  .landing-shell:has(#hero) #hero {
+    padding-top: 96px !important;
+  }
+
+  .landing-shell:has(.contact-hero) .contact-hero {
+    padding-top: 104px;
+  }
+}
+
+@media (max-width: 640px) {
+  .landing-shell:has(#hero) #hero {
+    padding-top: 84px !important;
+  }
+
+  .landing-shell:has(.contact-hero) .contact-hero {
+    padding-top: 88px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .landing-shell .landing-premium-nav,
   .landing-shell .landing-nav-link,

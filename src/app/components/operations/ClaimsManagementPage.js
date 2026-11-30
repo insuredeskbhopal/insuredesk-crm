@@ -427,10 +427,11 @@ export default function ClaimsManagementPage() {
               <div className="claims-add-modal-header">
                 <div className="claims-add-modal-titlebar">
                   <Image
-                    src="/brand/main-logo-wide.webp"
+                    src="/brand/main-logo-wide.svg"
                     alt="Bima Headquarter"
                     width={133}
                     height={74}
+                    unoptimized
                     className="claims-add-modal-logo"
                   />
                   <div className="claims-add-modal-titlecopy">

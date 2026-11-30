@@ -7,10 +7,10 @@ export default function BrandLogo({ href, className = "", compact = false, varia
     <span className={`brand-logo ${compact ? "compact" : ""} ${isWhite ? "brand-logo-white" : ""} ${className}`.trim()}>
       <Image
         className="brand-logo-image"
-        src={isWhite ? "/brand/white-logo.webp" : "/brand/main-logo-wide.webp"}
+        src={isWhite ? "/brand/white-logo.svg" : "/brand/main-logo-wide.svg"}
         alt="Bima Headquarter"
-        width={isWhite ? 1382 : 1024}
-        height={isWhite ? 763 : 570}
+        width={isWhite ? 1698 : 1610}
+        height={isWhite ? 870 : 800}
         unoptimized
       />
     </span>

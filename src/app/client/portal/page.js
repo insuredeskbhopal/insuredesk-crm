@@ -449,10 +449,11 @@ export default function ClientPortal() {
           <div className="max-w-6xl mx-auto px-6 h-16 flex items-center justify-between">
             <div className="flex items-center gap-2">
               <Image
-                src="/brand/main-logo-wide.webp"
+                src="/brand/main-logo-wide.svg"
                 alt="Bima Headquarter"
                 width={1024}
                 height={570}
+                unoptimized
                 className="h-11 w-auto object-contain"
               />
             </div>
@@ -1160,10 +1161,11 @@ export default function ClientPortal() {
         <header className="sticky top-0 bg-white/95 backdrop-blur-md border-b border-slate-200/60 px-4 h-14 flex items-center justify-between z-30 shadow-sm">
           <div className="flex items-center gap-1.5">
             <Image
-              src="/brand/main-logo-wide.webp"
+              src="/brand/main-logo-wide.svg"
               alt="Bima Headquarter"
               width={1024}
               height={570}
+              unoptimized
               className="h-9 w-auto object-contain"
             />
           </div>
@@ -1221,10 +1223,11 @@ export default function ClientPortal() {
                   </div>
                   <div className="h-9 rounded-lg bg-white/20 flex items-center justify-center px-2 border border-white/20 shadow-sm">
                     <Image
-                      src="/brand/main-logo-wide.webp"
+                      src="/brand/main-logo-wide.svg"
                       alt="BH"
                       width={1024}
                       height={570}
+                      unoptimized
                       className="h-6 w-auto object-contain brightness-0 invert"
                     />
                   </div>

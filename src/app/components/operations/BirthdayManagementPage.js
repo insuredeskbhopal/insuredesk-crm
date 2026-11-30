@@ -1312,10 +1312,11 @@ export default function BirthdayManagementPage() {
             <div className="p-4 border-b border-slate-250 flex items-center justify-between bg-slate-50">
               <div className="flex items-center gap-3">
                 <Image
-                  src="/brand/main-logo-wide.webp"
+                  src="/brand/main-logo-wide.svg"
                   alt="Bima Headquarter"
                   width={140}
                   height={78}
+                  unoptimized
                   className="h-10 w-auto object-contain"
                 />
                 <div className="border-l border-slate-300 pl-3">
@@ -1496,10 +1497,11 @@ export default function BirthdayManagementPage() {
             <div className="p-4 border-b border-slate-250 flex items-center justify-between bg-slate-50">
               <div className="flex items-center gap-3">
                 <Image
-                  src="/brand/main-logo-wide.webp"
+                  src="/brand/main-logo-wide.svg"
                   alt="Bima Headquarter"
                   width={140}
                   height={78}
+                  unoptimized
                   className="h-12 w-auto object-contain"
                 />
                 <div className="border-l border-slate-300 pl-3">
@@ -1728,10 +1730,11 @@ export default function BirthdayManagementPage() {
             <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50/80">
               <div className="flex items-center gap-3.5">
                 <Image
-                  src="/brand/main-logo-wide.webp"
+                  src="/brand/main-logo-wide.svg"
                   alt="Bima Headquarter"
                   width={140}
                   height={78}
+                  unoptimized
                   className="h-11 w-auto object-contain"
                 />
                 <div className="border-l border-slate-300 pl-3.5">

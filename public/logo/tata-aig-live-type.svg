@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="232" height="232" viewBox="0 0 232 232">
+  <title>TATA AIG — redrawn</title>
+  <g id="Layer_1" data-name="Layer 1">
+    <g id="Square_frame" data-name="Square frame">
+      <rect id="Blue_outer_square" data-name="Blue outer square" x="33.5" y="17.25" width="168.5" height="168.5" fill="#01448e"/>
+      <rect id="White_inset_frame" data-name="White inset frame" x="38.3" y="22.05" width="158.9" height="158.9" fill="#fefeff"/>
+      <rect id="Blue_inner_square" data-name="Blue inner square" x="44.25" y="28" width="147" height="147" fill="#01448e"/>
+    </g>
+    <g id="TATA_wordmark" data-name="TATA wordmark">
+      <polygon id="TATA___first_T" data-name="TATA · first T" points="57.2,54 86.4,54 86.4,63.6 78.15,63.6 78.15,84.35 64.85,84.35 64.85,63.6 57.2,63.6" fill="#fefeff"/>
+      <polygon id="TATA___first_A" data-name="TATA · first A" points="82.85,84.35 94.45,54 107.95,54 119.95,84.35 106.45,84.35 101.25,70.6 96.2,84.35" fill="#fefeff"/>
+      <polygon id="TATA___second_T" data-name="TATA · second T" points="116.05,54 145.25,54 145.25,63.6 137,63.6 137,84.35 123.7,84.35 123.7,63.6 116.05,63.6" fill="#fefeff"/>
+      <polygon id="TATA___second_A" data-name="TATA · second A" points="141.7,84.35 153.3,54 166.8,54 178.8,84.35 165.3,84.35 160.1,70.6 155.05,84.35" fill="#fefeff"/>
+    </g>
+    <text transform="matrix(0.961 0 0 1 73.356 127)" x="0" y="0" xml:space="preserve" font-family="&apos;CG Times&apos;, serif" font-size="52.966" fill="#fefeff" letter-spacing="-0.305"><tspan x="0" y="0">AIG</tspan></text>
+    <text transform="matrix(1.014 0 0 1 55.542 148)" x="0" y="0" xml:space="preserve" font-family="&apos;Segoe UI&apos;, sans-serif" font-size="18.54" font-weight="bold" fill="#fefeff" letter-spacing="2.106"><tspan x="0" y="0">INSURANCE</tspan></text>
+    <text transform="matrix(0.969 0 0 1 12.898 213.6)" x="0" y="0" xml:space="preserve" font-family="&apos;Univers Condensed&apos;, sans-serif" font-size="24.367" font-weight="bold" fill="#01448e" letter-spacing="2.434"><tspan x="0" y="0">WITH YOU ALWAYS</tspan></text>
+  </g>
+</svg>

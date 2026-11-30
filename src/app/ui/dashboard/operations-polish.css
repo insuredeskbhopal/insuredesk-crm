@@ -1673,7 +1673,7 @@
   width: 133px;
   height: 74px;
   flex: 0 0 133px;
-  background: url("/brand/main-logo-wide.webp") center / contain no-repeat;
+  background: url("/brand/main-logo-wide.svg") center / contain no-repeat;
   content: "";
 }
 

@@ -762,7 +762,7 @@ export default function RenewalImportStudioModal({ isOpen, onClose, onImportSucc
           <div className="rn-studio-header">
             <div className="rn-studio-brand-group">
               <Image
-                src="/brand/main-logo-wide.webp"
+                src="/brand/main-logo-wide.svg"
                 alt="Bima Headquarter"
                 width={124}
                 height={52}
