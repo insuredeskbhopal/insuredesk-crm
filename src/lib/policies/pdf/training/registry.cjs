@@ -35,6 +35,9 @@ const bajajAllianzFire = require("./bajaj-allianz/fire.cjs");
 const tataAigFire = require("./tata-aig/fire.cjs");
 const shriramMotor = require("./shriram/motor.cjs");
 const bajajAllianzHealth = require("./bajaj-allianz/health.cjs");
+const iffcoTokioCar = require("./iffco-tokio/car.cjs");
+const iciciLombardEar = require("./icici-lombard/ear.cjs");
+const bajajAllianzFlexiBusiness = require("./bajaj-allianz/flexi-business.cjs");
 
 const trainers = [
   iciciLombardMotor,
@@ -43,6 +46,7 @@ const trainers = [
   iciciLombardWc,
   iciciLombardPublicLiability,
   iciciLombardFidelity,
+  iciciLombardEar,
   iciciLombardCpm,
   iciciLombardMarine,
   iciciLombardGpa,
@@ -61,6 +65,7 @@ const trainers = [
   careHealthHealth,
   iffcoTokioMotor,
   iffcoTokioWarehouse,
+  iffcoTokioCar,
   iffcoTokioNonMotor,
   tataAigMotor,
   libertyMotor,
@@ -70,6 +75,7 @@ const trainers = [
   bajajAllianzMotor,
   bajajAllianzWarehouse,
   bajajAllianzFire,
+  bajajAllianzFlexiBusiness,
   bajajAllianzHealth,
   royalSundaramMotor,
   futureGeneraliMotor,
@@ -255,8 +261,16 @@ function isIffcoTokioWarehouse(result = {}, context = {}) {
   return hasProduct && hasWarehouseSignal;
 }
 
+function isIffcoTokioCar(result = {}, context = {}) {
+  const text = String(context.text || result.sourceText || "");
+  if (!/IFFCO\s*[- ]?\s*TOKIO/i.test(text)) return false;
+  if (/Private\s+Car|Two\s+Wheeler|Goods\s+Carrying\s+Commercial|Passenger\s+Carrying/i.test(text)) return false;
+  return /Contractors?\s+All\s+Risk|IRDAN106P0011V01200001/i.test(text);
+}
+
 function isIffcoTokioNonMotor(result = {}, context = {}) {
   if (isIffcoTokioWarehouse(result, context)) return false;
+  if (isIffcoTokioCar(result, context)) return false;
   const text = String(context.text || result.sourceText || "");
   if (!/IFFCO\s*[- ]?\s*TOKIO/i.test(text)) return false;
   if (/Private\s+Car|Two\s+Wheeler|Goods\s+Carrying\s+Commercial|Passenger\s+Carrying/i.test(text)) return false;
@@ -280,7 +294,16 @@ function isIciciLombardFidelity(result = {}, context = {}) {
   return /FIDELITY\s+GUARANTEE|Misc\s*03|\b4003\//i.test(text);
 }
 
+function isIciciLombardEar(result = {}, context = {}) {
+  const text = String(context.text || result.sourceText || "").replace(/\u00a0/g, " ").replace(/\u00ad/g, "-");
+  if (!/ICICI\s+Lombard/i.test(text)) return false;
+  if (/SMT\s+ANSHU\s+SINGH\s+PARIHAR|5006\/451959722/i.test(text)) return false;
+  if (/Contractor'?s?\s+Plant\s+(?:and|&)\s+Machinery/i.test(text)) return false;
+  return /ERECTION\s+ALL\s+RISKS\s+INSURANCE\s+POLICY\s*\n?\s*S\s*C\s*H\s*E\s*D\s*U\s*L\s*E/i.test(text);
+}
+
 function isIciciLombardCpm(result = {}, context = {}) {
+  if (isIciciLombardEar(result, context)) return false;
   const text = String(context.text || result.sourceText || "");
   if (!/ICICI\s+Lombard/i.test(text)) return false;
   return /Engg\s*06|Contractors?\s+Plant\s+and\s+Machinery|\b5006\//i.test(text);
@@ -323,6 +346,14 @@ function isBajajAllianzFire(result = {}, context = {}) {
   if (/Private\s+Car|Two\s+Wheeler|Commercial\s+Vehicle|Goods\s+Carrying|Passenger\s+Carrying|Motor\s+Package|Motor\s+Policy|Drive\s*Smart/i.test(text)) return false;
   if (/\b(?:Engine\s+No|Chassis\s+No|Registration\s+No|Vehicle\s+Make|Vehicle\s+Model)\b/i.test(text)) return false;
   return /SHOP\s+NON\s+HAZARDOUS/i.test(text) || /OG-\d{2}-\d{4}-4056-\d{8}/i.test(text);
+}
+
+function isBajajAllianzFlexiBusiness(result = {}, context = {}) {
+  if (isBajajAllianzWarehouse(result, context) || isBajajAllianzFire(result, context)) return false;
+  const text = String(context.text || result.sourceText || "");
+  if (!/BAJAJ\s*(?:ALLIANZ|GENERAL)/i.test(text)) return false;
+  if (/Private\s+Car|Two\s+Wheeler|Two-Wheeler|Commercial\s+Vehicle|Goods\s+Carrying|Passenger\s+Carrying|Motor\s+Package|Motor\s+Policy|Drive\s*Smart|Drive\s*Assure/i.test(text)) return false;
+  return /FLEXI\s+BUSINESS\s+ADVANTAGE\s+INSURANCE\s+POLICY|IRDAN113RPMS0032V01202425/i.test(text);
 }
 
 function isShriramMotor(result = {}, context = {}) {
@@ -530,6 +561,9 @@ function deriveTrainingScope(result = {}, context = {}) {
   if (isIciciLombardFidelity(result, context)) {
     return { insurer: "icici-lombard", category: "fidelity" };
   }
+  if (isIciciLombardEar(result, context)) {
+    return { insurer: "icici-lombard", category: "ear" };
+  }
   if (isIciciLombardCpm(result, context)) {
     return { insurer: "icici-lombard", category: "cpm" };
   }
@@ -548,6 +582,9 @@ function deriveTrainingScope(result = {}, context = {}) {
   if (isBajajAllianzFire(result, context)) {
     return { insurer: "bajaj-allianz", category: "fire" };
   }
+  if (isBajajAllianzFlexiBusiness(result, context)) {
+    return { insurer: "bajaj-allianz", category: "flexi-business" };
+  }
   if (isTataAigFire(result, context)) {
     return { insurer: "tata-aig", category: "fire" };
   }
@@ -559,6 +596,9 @@ function deriveTrainingScope(result = {}, context = {}) {
   }
   if (isIffcoTokioWarehouse(result, context)) {
     return { insurer: "iffco-tokio", category: "warehouse" };
+  }
+  if (isIffcoTokioCar(result, context)) {
+    return { insurer: "iffco-tokio", category: "car" };
   }
   if (isIffcoTokioNonMotor(result, context)) {
     return { insurer: "iffco-tokio", category: "fire" };
@@ -668,6 +708,16 @@ function establishTrainingIdentity(result = {}, context = {}) {
       sourceDocumentType: "ICICI_LOMBARD_FIDELITY_V1",
     };
   }
+  if (isIciciLombardEar(result, context)) {
+    return {
+      ...result,
+      insuranceCompany: "ICICI Lombard General Insurance Company Limited",
+      companyName: "ICICI Lombard General Insurance Company Limited",
+      documentCategory: "Erection All Risks Insurance",
+      documentFormat: "ICICI_LOMBARD_EAR_V1",
+      sourceDocumentType: "ICICI_LOMBARD_EAR_V1",
+    };
+  }
   if (isIciciLombardCpm(result, context)) {
     return {
       ...result,
@@ -731,6 +781,16 @@ function establishTrainingIdentity(result = {}, context = {}) {
       sourceDocumentType: "BAJAJ_ALLIANZ_FIRE_V1",
     };
   }
+  if (isBajajAllianzFlexiBusiness(result, context)) {
+    return {
+      ...result,
+      insuranceCompany: "Bajaj Allianz General Insurance Company Limited",
+      companyName: "Bajaj Allianz General Insurance Company Limited",
+      documentCategory: "Package Insurance",
+      documentFormat: "BAJAJ_ALLIANZ_FLEXI_BUSINESS_V1",
+      sourceDocumentType: "BAJAJ_ALLIANZ_FLEXI_BUSINESS_V1",
+    };
+  }
   if (isTataAigFire(result, context)) {
     return {
       ...result,
@@ -773,6 +833,16 @@ function establishTrainingIdentity(result = {}, context = {}) {
       documentCategory: category,
       documentFormat: "IFFCO_TOKIO_WAREHOUSE_V1",
       sourceDocumentType: "IFFCO_TOKIO_WAREHOUSE_V1",
+    };
+  }
+  if (isIffcoTokioCar(result, context)) {
+    return {
+      ...result,
+      insuranceCompany: "IFFCO Tokio General Insurance Company Limited",
+      companyName: "IFFCO Tokio General Insurance Company Limited",
+      documentCategory: "Contractors All Risk Insurance",
+      documentFormat: "IFFCO_TOKIO_CAR_V1",
+      sourceDocumentType: "IFFCO_TOKIO_CAR_V1",
     };
   }
   if (isIffcoTokioNonMotor(result, context)) {
