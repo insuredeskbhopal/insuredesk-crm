@@ -167,16 +167,18 @@ export const MONTHLY_POLICY_CATEGORIES = [
 
 export function getPolicyCategory(record) {
   if (!record || typeof record !== "object") return "other";
-  if (record.policyCategory) return record.policyCategory.toLowerCase();
   const d = record.reviewedData || record.data || {};
   const policyType = String(record.policyType || d.policyType || record.selectedPolicyType || record.detectedPolicyType || "").trim();
   const serviceCat = String(record.documentCategory || record.selectedServiceCategory || record.detectedServiceCategory || "").trim();
   const docCat = String(d.documentCategory || d.policyCategory || "").trim();
   const docFormat = String(record.documentFormat || d.documentFormat || "").trim();
-  const sourceFile = String(record.sourceFile || record.pdfFileName || "").trim();
-  const hasVehicle = Boolean(d.vehicleNumber || d.registrationNumber || d.makeModel || d.engineNumber || d.chassisNumber);
-
-  const combined = `${policyType} ${serviceCat} ${docCat} ${docFormat} ${sourceFile}`.toLowerCase();
+  for (const value of [record.policyCategory, serviceCat, docCat]) {
+    const category = String(value || "").trim().toLowerCase().replace(/[-_]+/g, " ");
+    if (/^(motor|warehouse|health)(?: insurance| policy)?$/.test(category)) return category.split(" ")[0];
+    if (/^(non motor|fire|burglary|marine|engineering|public liability|fidelity|workm[ae]n.s? compensation|workmen compensation)(?: insurance| policy)?$/.test(category)) return "non-motor";
+  }
+  const hasVehicle = Boolean(record.vehicleNumber || record.registrationNumber || d.vehicleNumber || d.registrationNumber || d.makeModel || d.engineNumber || d.chassisNumber);
+  const combined = `${policyType} ${serviceCat} ${docCat} ${docFormat}`.toLowerCase();
 
   // 1. Health check
   if (
@@ -209,7 +211,7 @@ export function getPolicyCategory(record) {
     /\b(tw\s*-\s*package|tw\s*-\s*od|tw\s*-\s*tp|tw-od|tw-tp|pvt\s*-\s*package|pvt\s*-\s*od|pvt\s*-\s*tp|pvt-od|pvt-tp|pvt\s*-package)\b/i.test(cleanCombinedWithoutNonMotor) ||
     /\b(own\s*damage|liability\s*only|stand\s*alone\s*motor|motor\s*comprehensive)\b/i.test(cleanCombinedWithoutNonMotor);
 
-  if (hasVehicle || (hasMotorKeywords && !isExplicitNonMotor)) {
+  if ((hasVehicle || hasMotorKeywords) && !isExplicitNonMotor) {
     return "motor";
   }
 
@@ -782,7 +784,7 @@ function buildReport(category, context, summary) {
     base.kpis = [
       kpi("Policies Saved", summary.totalPolicies, context.dateRange.label),
       kpi("Insurance Companies", insurerRows.length),
-      kpi("Total Premium", formatCurrency(summary.totalPremium)),
+      kpi("Total Premium", formatCurrency(summary.totalPremium, 2)),
     ];
     base.charts = [
       donutChart(
@@ -799,7 +801,7 @@ function buildReport(category, context, summary) {
           row.company,
           context.dateRange.label,
           row.policies,
-          formatCurrency(row.premium),
+          formatCurrency(row.premium, 2),
           formatCurrency(row.sumInsured),
         ]),
       ),
@@ -812,7 +814,7 @@ function buildReport(category, context, summary) {
           record.insuredName || "-",
           record.policyType || "-",
           record.insuranceCompany || "-",
-          formatCurrency(parseMoney(record.netPremium || record.totalPremium || record.premium)),
+          formatCurrency(parseMoney(record.netPremium || record.totalPremium || record.premium), 2),
         ]),
       ),
     ];
@@ -1513,13 +1515,13 @@ function daysBetween(a, b) {
   return Math.floor((startOfDay(new Date(b)) - startOfDay(new Date(a))) / 86400000);
 }
 
-export function formatCurrency(value) {
+export function formatCurrency(value, fractionDigits = 0) {
   const numeric = Number(value) || 0;
   if (!numeric) return "Rs. 0";
   return new Intl.NumberFormat("en-IN", {
     style: "currency",
     currency: "INR",
-    maximumFractionDigits: 0,
+    maximumFractionDigits: fractionDigits,
   }).format(numeric);
 }
 

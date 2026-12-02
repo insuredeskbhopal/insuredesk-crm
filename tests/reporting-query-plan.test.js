@@ -22,9 +22,20 @@ vi.mock("@/lib/records/scoped-data", () => ({
 }));
 
 import {
+  getPolicyCategory,
   getReportQueryPlan,
   loadReportingCenterData,
 } from "../src/app/lib/reporting/business-intelligence.js";
+
+it("classifies coverage independently of the insured's filename", () => {
+  const sourceFile = "MS MODI WAREHOUSE TENDUKHEDA_MP49ZE9569.pdf";
+  const policyType = "Commercial Vehicle Package Policy";
+  expect(getPolicyCategory({ sourceFile, policyType, documentCategory: "Motor Insurance" })).toBe("motor");
+  expect(getPolicyCategory({ sourceFile, policyType })).toBe("motor");
+  expect(getPolicyCategory({ sourceFile })).toBe("other");
+  expect(getPolicyCategory({ policyType, policyCategory: "Warehouse Insurance" })).toBe("warehouse");
+  expect(getPolicyCategory({ vehicleNumber: "MP49ZE9569", documentCategory: "Fire Insurance" })).toBe("non-motor");
+});
 
 const allCalls = () =>
   Object.values(prismaMock).reduce(
@@ -103,6 +114,7 @@ describe("business intelligence category query plan", () => {
     expect(data.dateRange.start.getMonth()).toBe(6);
     expect(data.report.filterOptions.policyCategories).toEqual([
       { value: "motor", label: "Motor Policy" },
+      { value: "non-motor", label: "Non-Motor Policy" },
       { value: "warehouse", label: "Warehouse Policy" },
       { value: "health", label: "Health Policy" },
       { value: "other", label: "Other Policy" },
